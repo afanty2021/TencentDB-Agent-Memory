@@ -171,3 +171,9 @@ metadata:
       userId: "${TDAI_MEMORY_SYSTEM_USER_ID}"
       displayName: "${TDAI_MEMORY_SYSTEM_USER_NAME}"
       userKey: "${TDAI_MEMORY_SYSTEM_USER_KEY}"
+
+# ── 按人分库（§13.1 割接第 4 步开启；回滚 = enabled: false + 重启网关）──
+multiUser:
+  enabled: true
+  ownerUserIds: [huangzhengbo]
+  userPromptMode: chat
