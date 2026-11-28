@@ -52,6 +52,7 @@ import { MemoryPipelineManager } from "../utils/pipeline-manager.js";
 import { CheckpointManager } from "../utils/checkpoint.js";
 import { SessionFilter } from "../utils/session-filter.js";
 import { StandaloneLLMRunner, StandaloneLLMRunnerFactory } from "../adapters/standalone/llm-runner.js";
+import type { StandaloneLLMFallbackConfig } from "../adapters/standalone/llm-runner.js";
 import { resolveStandaloneLlmForRuntime } from "../adapters/standalone/llm-provider-resolver.js";
 import { MetricTrackingRunnerFactory } from "./report/metric-tracking-runner.js";
 
@@ -671,6 +672,7 @@ export class TdaiCore {
     maxTokens: number;
     timeoutMs: number;
     stream: boolean;
+    fallback: StandaloneLLMFallbackConfig | undefined;
   } {
     const resolved = resolveStandaloneLlmForRuntime(this.cfg.llm, this.instanceId);
     return {
@@ -680,6 +682,9 @@ export class TdaiCore {
       maxTokens: resolved.maxTokens ?? 4096,
       timeoutMs: resolved.timeoutMs ?? 120_000,
       stream: resolved.stream ?? false,
+      // provider=proxy 时 resolver 原样透传（proxy 是单端点改写，无 failover
+      // 语义）；openai 直连路径同样原样透传。runner 端未配置 = 行为不变。
+      fallback: resolved.fallback,
     };
   }
 
@@ -1072,6 +1077,7 @@ export class TdaiCore {
         maxTokens: runtimeLlm.maxTokens,
         timeoutMs: runtimeLlm.timeoutMs,
         stream: runtimeLlm.stream,
+        fallback: runtimeLlm.fallback,
       },
       // Default to enabled so the runner doesn't strip caller-provided tools.
       enableTools: true,

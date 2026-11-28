@@ -2409,6 +2409,7 @@ export class TdaiGateway {
         model: effective.model ?? "default",
         timeoutMs: effective.timeoutMs ?? 120_000,
         stream: effective.stream ?? false,
+        fallback: effective.fallback,
       },
     });
     const cfg = this.core.getResolvedSkillConfig();

@@ -15,7 +15,10 @@ import { getEnv } from "../utils/env.js";
 import { parseConfig as parseMemoryConfig } from "../config.js";
 import type { MemoryPromptMode, MemoryTdaiConfig } from "../config.js";
 import { normalizeUserId } from "../utils/user-id.js";
-import type { StandaloneLLMConfig } from "../adapters/standalone/llm-runner.js";
+import type {
+  StandaloneLLMConfig,
+  StandaloneLLMFallbackConfig,
+} from "../adapters/standalone/llm-runner.js";
 
 // ============================
 // Gateway config types
@@ -622,6 +625,35 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
   const rawLlmProvider = env("TDAI_LLM_PROVIDER") ?? str(llmConfig, "provider");
   const llmProvider: "openai" | "proxy" =
     rawLlmProvider === "proxy" ? "proxy" : "openai";
+  // ── 备用端点（llm.fallback；主端点失败时对同一请求回落一次，仿 Hermes
+  // fallback_providers 机制，2026-11-28）──
+  // env 优先于 yaml；baseUrl+model 齐全才生效，残缺配置 stderr WARN 一次并
+  // 忽略（fallback 是可选韧性，不挡启动）。apiKey 走 ${VAR} 插值（expandEnvVars
+  // 已对整个 fileConfig 生效），env 变量与 yaml 内插值变量不同名时互不干扰。
+  const llmFallbackGroup = obj(llmConfig, "fallback");
+  const llmFallbackCandidate = {
+    baseUrl: env("TDAI_LLM_FALLBACK_BASE_URL") ?? str(llmFallbackGroup, "baseUrl"),
+    apiKey: env("TDAI_LLM_FALLBACK_API_KEY") ?? str(llmFallbackGroup, "apiKey") ?? "",
+    model: env("TDAI_LLM_FALLBACK_MODEL") ?? str(llmFallbackGroup, "model"),
+    timeoutMs:
+      envInt("TDAI_LLM_FALLBACK_TIMEOUT_MS") ?? num(llmFallbackGroup, "timeoutMs") ?? undefined,
+  };
+  const llmFallback: StandaloneLLMFallbackConfig | undefined =
+    llmFallbackCandidate.baseUrl && llmFallbackCandidate.model
+      ? {
+          baseUrl: llmFallbackCandidate.baseUrl,
+          apiKey: llmFallbackCandidate.apiKey,
+          model: llmFallbackCandidate.model,
+          ...(llmFallbackCandidate.timeoutMs !== undefined
+            ? { timeoutMs: llmFallbackCandidate.timeoutMs }
+            : {}),
+        }
+      : undefined;
+  if (!llmFallback && (llmFallbackCandidate.baseUrl || llmFallbackCandidate.model)) {
+    process.stderr.write(
+      "[gateway-config] llm.fallback requires both baseUrl and model; incomplete fallback ignored\n",
+    );
+  }
   const llm: StandaloneLLMConfig = {
     baseUrl: env("TDAI_LLM_BASE_URL") ?? str(llmConfig, "baseUrl") ?? "https://api.openai.com/v1",
     apiKey: env("TDAI_LLM_API_KEY") ?? str(llmConfig, "apiKey") ?? "",
@@ -639,6 +671,7 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
       if (envVal !== undefined) return envVal === "true";
       return bool(llmConfig, "stream") ?? false;
     })(),
+    fallback: llmFallback,
   };
 
   // Memory config (reuse the plugin's parseConfig for full compatibility)
@@ -677,6 +710,7 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
       proxy: {
         useMemorySystemUserKey: llm.proxy?.useMemorySystemUserKey ?? true,
       },
+      fallback: llm.fallback,
     };
   }
 

@@ -77,6 +77,21 @@ function buildTelemetryMetadata(params: LLMRunParams): Record<string, unknown> {
 // Configuration
 // ============================
 
+/**
+ * llm.fallback —— 主端点传输失败（限速/5xx/网络/超时）时的一次性回落端点
+ * （2026-11-28，仿 Hermes fallback_providers 机制；LKEAP 限速丢档战役）。
+ */
+export interface StandaloneLLMFallbackConfig {
+  /** OpenAI 兼容 API base URL（如 "http://127.0.0.1:8001/v1"）。 */
+  baseUrl: string;
+  /** 备用端点 API key。 */
+  apiKey?: string;
+  /** 备用模型名。 */
+  model: string;
+  /** 该次回落请求的超时毫秒数；缺省继承主端点 timeoutMs。 */
+  timeoutMs?: number;
+}
+
 export interface StandaloneLLMConfig {
   /** OpenAI-compatible API base URL (e.g. "https://api.openai.com/v1"). */
   baseUrl: string;
@@ -109,6 +124,8 @@ export interface StandaloneLLMConfig {
    * 透传给调用方,只是"以流式协议请求上游后等待完整文本"的兼容层。
    */
   stream?: boolean;
+  /** 备用端点；主端点调用抛错时对同一请求重试一次。未配置 = 行为不变。 */
+  fallback?: StandaloneLLMFallbackConfig;
 }
 
 // ============================
@@ -327,17 +344,26 @@ export class StandaloneLLMRunner implements LLMRunner {
       tools = undefined; // pure-text task — never expose any tool to the model
     }
 
-    try {
+    // Per-attempt invocation: build call params for one (provider, model) pair
+    // and run generateText/streamText. Transport failure — including the AI
+    // SDK's own internal retry exhausting ("Failed after N attempts") — throws
+    // here; the fallback decision lives in run(), not in this helper.
+    const attempt = async (
+      activeProvider: ReturnType<typeof createOpenAI>,
+      activeModel: string,
+      attemptTimeoutMs: number,
+    ) => {
       // H-11 Step 2: combine internal timeout with caller-provided abortSignal
       // (e.g. pipeline-worker lost its lock and wants the LLM call to bail out).
       // AbortSignal.any (Node 20+) aborts when ANY of the listed signals abort.
-      const timeoutSignal = AbortSignal.timeout(timeoutMs);
+      // Fresh timeout per attempt — a fallback invocation gets its own budget.
+      const timeoutSignal = AbortSignal.timeout(attemptTimeoutMs);
       const combinedSignal = params.abortSignal
         ? AbortSignal.any([timeoutSignal, params.abortSignal])
         : timeoutSignal;
 
       const callParams = {
-        model: provider.chat(this.model),
+        model: activeProvider.chat(activeModel),
         system: params.systemPrompt,
         prompt: params.prompt,
         // Only attach tools when actually enabled — passing an empty object
@@ -359,8 +385,8 @@ export class StandaloneLLMRunner implements LLMRunner {
       // 读 totalUsage 而不是单 step 的 usage —— tool-call 多 step 时后者只报最后一步,
       // 会漏掉前序工具调用请求的用量,导致 credit 计费偏低。
       // ai@6.0.164 的字段是 inputTokens/outputTokens/totalTokens。
-      const { text, usage, steps } = this.stream
-        ? await (async () => {
+      return this.stream
+        ? (async () => {
             const streamResult = streamText(callParams);
             return {
               text: ((await streamResult.text) ?? "").trim(),
@@ -368,7 +394,7 @@ export class StandaloneLLMRunner implements LLMRunner {
               steps: await streamResult.steps,
             };
           })()
-        : await (async () => {
+        : (async () => {
             const genResult = await generateText(callParams);
             return {
               text: (genResult.text ?? "").trim(),
@@ -376,87 +402,156 @@ export class StandaloneLLMRunner implements LLMRunner {
               steps: genResult.steps,
             };
           })();
+    };
 
-      const totalMs = Date.now() - runStartMs;
+    // Fallback endpoint (2026-11-28: llm.fallback, mirroring the Hermes
+    // fallback_providers mechanism). Incomplete fallback (missing baseUrl or
+    // model) = not configured → legacy behavior, byte-identical. The provider
+    // client is built lazily: createOpenAI does no I/O, and the endpoint is
+    // only contacted when (and only when) the primary attempt throws.
+    const fallbackConfig =
+      this.config.fallback?.baseUrl && this.config.fallback?.model
+        ? this.config.fallback
+        : undefined;
 
-      // 暴露 token usage 到 side-channel（供 MetricTrackingRunner 读取）
-      // AI SDK 用 inputTokens/outputTokens,我们的内部 LLMUsage 沿用旧命名
-      // promptTokens/completionTokens 以匹配 MetricTrackingRunner。
-      if (usage) {
-        const promptTokens = usage.inputTokens ?? 0;
-        const completionTokens = usage.outputTokens ?? 0;
-        this.lastUsage = {
-          promptTokens,
-          completionTokens,
-          totalTokens: usage.totalTokens ?? promptTokens + completionTokens,
-        };
-      } else {
-        this.lastUsage = undefined;
-      }
-
-      this.logger?.debug?.(
-        `${TAG} run() completed: ${totalMs}ms, steps=${steps.length}, output=${text.length} chars`,
-      );
-
-      // Log each step's activity (tool calls + text output)
-      for (const step of steps) {
-        const calls = step.toolCalls ?? [];
-        const textLen = step.text?.length ?? 0;
-        if (calls.length > 0) {
-          const callSummary = calls.map((tc) =>
-            `${tc.toolName}(${JSON.stringify(tc.input).slice(0, 120)})`,
-          ).join(", ");
-          this.logger?.debug?.(
-            `${TAG} step[${step.stepNumber}] toolCalls: ${callSummary}`,
-          );
-        }
-        if (textLen > 0) {
-          this.logger?.debug?.(
-            `${TAG} step[${step.stepNumber}] text: ${textLen} chars, finishReason=${step.finishReason}`,
-          );
-        }
-        if (calls.length === 0 && textLen === 0) {
-          this.logger?.debug?.(
-            `${TAG} step[${step.stepNumber}] empty (no tools, no text), finishReason=${step.finishReason}`,
-          );
-        }
-      }
-
-      // Metric
-      if (params.instanceId) {
-        report("llm_call", {
-          taskId: params.taskId,
-          provider: "standalone",
-          model: this.model,
-          inputLength: params.prompt.length,
-          outputLength: text.length,
-          totalDurationMs: totalMs,
-          success: true,
-          error: null,
-        });
-      }
-
-      return text;
+    let result: Awaited<ReturnType<typeof attempt>>;
+    let activeModel = this.model;
+    try {
+      result = await attempt(provider, this.model, timeoutMs);
     } catch (err) {
-      const totalMs = Date.now() - runStartMs;
-      const errMsg = err instanceof Error ? err.message : String(err);
-      this.logger?.error(`${TAG} run() failed after ${totalMs}ms: ${errMsg}`);
+      const primaryMs = Date.now() - runStartMs;
+      const primaryErrMsg = err instanceof Error ? err.message : String(err);
+      // Caller-requested cancellation is not a transport failure — never fall
+      // back on it. Without a configured fallback this is the legacy failure
+      // path, unchanged.
+      if (params.abortSignal?.aborted || !fallbackConfig) {
+        this.logger?.error(`${TAG} run() failed after ${primaryMs}ms: ${primaryErrMsg}`);
 
-      if (params.instanceId) {
-        report("llm_call", {
-          taskId: params.taskId,
-          provider: "standalone",
-          model: this.model,
-          inputLength: params.prompt.length,
-          outputLength: 0,
-          totalDurationMs: totalMs,
-          success: false,
-          error: errMsg,
-        });
+        if (params.instanceId) {
+          report("llm_call", {
+            taskId: params.taskId,
+            provider: "standalone",
+            model: this.model,
+            inputLength: params.prompt.length,
+            outputLength: 0,
+            totalDurationMs: primaryMs,
+            success: false,
+            error: primaryErrMsg,
+          });
+        }
+
+        throw err;
       }
 
-      throw err;
+      this.logger?.warn?.(
+        `${TAG} llm-fallback: primary failed after ${primaryMs}ms: ${primaryErrMsg.slice(0, 200)} ` +
+          `→ retrying on fallback model=${fallbackConfig.model}`,
+      );
+      activeModel = fallbackConfig.model;
+      const fallbackProvider = createOpenAI({
+        baseURL: fallbackConfig.baseUrl,
+        apiKey: fallbackConfig.apiKey ?? "",
+        compatibility: "compatible",
+      });
+      try {
+        result = await attempt(
+          fallbackProvider,
+          fallbackConfig.model,
+          fallbackConfig.timeoutMs ?? timeoutMs,
+        );
+      } catch (fallbackErr) {
+        const fallbackErrMsg =
+          fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+        // Aborted mid-fallback: the cancellation, not the stale primary error,
+        // is the freshest cause — surface it.
+        if (params.abortSignal?.aborted) {
+          throw fallbackErr;
+        }
+        const fallbackMs = Date.now() - runStartMs - primaryMs;
+        this.logger?.error(
+          `${TAG} llm-fallback failed after ${fallbackMs}ms: ${fallbackErrMsg.slice(0, 200)}; rethrowing primary error`,
+        );
+        const totalMs = Date.now() - runStartMs;
+        this.logger?.error(`${TAG} run() failed after ${totalMs}ms: ${primaryErrMsg}`);
+
+        if (params.instanceId) {
+          report("llm_call", {
+            taskId: params.taskId,
+            provider: "standalone",
+            model: this.model,
+            inputLength: params.prompt.length,
+            outputLength: 0,
+            totalDurationMs: totalMs,
+            success: false,
+            error: primaryErrMsg,
+          });
+        }
+
+        throw err;
+      }
     }
+
+    const totalMs = Date.now() - runStartMs;
+
+    // 暴露 token usage 到 side-channel（供 MetricTrackingRunner 读取）
+    // AI SDK 用 inputTokens/outputTokens,我们的内部 LLMUsage 沿用旧命名
+    // promptTokens/completionTokens 以匹配 MetricTrackingRunner。
+    if (result.usage) {
+      const promptTokens = result.usage.inputTokens ?? 0;
+      const completionTokens = result.usage.outputTokens ?? 0;
+      this.lastUsage = {
+        promptTokens,
+        completionTokens,
+        totalTokens: result.usage.totalTokens ?? promptTokens + completionTokens,
+      };
+    } else {
+      this.lastUsage = undefined;
+    }
+
+    this.logger?.debug?.(
+      `${TAG} run() completed: ${totalMs}ms, steps=${result.steps.length}, output=${result.text.length} chars` +
+        `${activeModel !== this.model ? ` (fallback model=${activeModel})` : ""}`,
+    );
+
+    // Log each step's activity (tool calls + text output)
+    for (const step of result.steps) {
+      const calls = step.toolCalls ?? [];
+      const textLen = step.text?.length ?? 0;
+      if (calls.length > 0) {
+        const callSummary = calls.map((tc) =>
+          `${tc.toolName}(${JSON.stringify(tc.input).slice(0, 120)})`,
+        ).join(", ");
+        this.logger?.debug?.(
+          `${TAG} step[${step.stepNumber}] toolCalls: ${callSummary}`,
+        );
+      }
+      if (textLen > 0) {
+        this.logger?.debug?.(
+          `${TAG} step[${step.stepNumber}] text: ${textLen} chars, finishReason=${step.finishReason}`,
+        );
+      }
+      if (calls.length === 0 && textLen === 0) {
+        this.logger?.debug?.(
+          `${TAG} step[${step.stepNumber}] empty (no tools, no text), finishReason=${step.finishReason}`,
+        );
+      }
+    }
+
+    // Metric — model 报实际产出输出的端点（fallback 成功路径即 fallback model）。
+    if (params.instanceId) {
+      report("llm_call", {
+        taskId: params.taskId,
+        provider: "standalone",
+        model: activeModel,
+        inputLength: params.prompt.length,
+        outputLength: result.text.length,
+        totalDurationMs: totalMs,
+        success: true,
+        error: null,
+      });
+    }
+
+    return result.text;
   }
 }
 

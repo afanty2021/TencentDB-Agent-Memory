@@ -7,6 +7,8 @@
  * Minimal config (zero config): {} — all fields have sensible defaults.
  */
 
+import type { StandaloneLLMFallbackConfig } from "./adapters/standalone/llm-runner.js";
+
 // ============================
 // Type definitions
 // ============================
@@ -236,6 +238,8 @@ export interface StandaloneLLMOverrideConfig {
    * 等待完整文本",给只接受流式的兼容后端做兼容层用。
    */
   stream?: boolean;
+  /** 备用端点；主端点调用抛错时对同一请求重试一次。未配置 = 行为不变。 */
+  fallback?: StandaloneLLMFallbackConfig;
 }
 
 /** Context Offload settings — controls multi-layer context compression. */
@@ -657,6 +661,21 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
           // 默认 true：走 proxy 时用 memory 系统用户 key 作为 Authorization。
           useMemorySystemUserKey: bool(proxyGroup, "useMemorySystemUserKey") ?? true,
         },
+        // 备用端点（与 gateway 侧同一完备性规则：baseUrl+model 齐全才生效，
+        // 残缺配置静默忽略 —— gateway 侧另有 stderr WARN）。
+        fallback: (() => {
+          const fbGroup = obj(llmGroup, "fallback");
+          const fbBaseUrl = str(fbGroup, "baseUrl");
+          const fbModel = str(fbGroup, "model");
+          if (!fbBaseUrl || !fbModel) return undefined;
+          const fbTimeoutMs = num(fbGroup, "timeoutMs");
+          return {
+            baseUrl: fbBaseUrl,
+            apiKey: str(fbGroup, "apiKey") ?? "",
+            model: fbModel,
+            ...(fbTimeoutMs !== undefined ? { timeoutMs: fbTimeoutMs } : {}),
+          };
+        })(),
       };
     })(),
     offload,
