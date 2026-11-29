@@ -637,6 +637,9 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
     model: env("TDAI_LLM_FALLBACK_MODEL") ?? str(llmFallbackGroup, "model"),
     timeoutMs:
       envInt("TDAI_LLM_FALLBACK_TIMEOUT_MS") ?? num(llmFallbackGroup, "timeoutMs") ?? undefined,
+    // yaml only (no env form): both are policy flags, not deployment secrets.
+    tools: bool(llmFallbackGroup, "tools"),
+    freeCredit: bool(llmFallbackGroup, "freeCredit"),
   };
   const llmFallback: StandaloneLLMFallbackConfig | undefined =
     llmFallbackCandidate.baseUrl && llmFallbackCandidate.model
@@ -646,6 +649,14 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
           model: llmFallbackCandidate.model,
           ...(llmFallbackCandidate.timeoutMs !== undefined
             ? { timeoutMs: llmFallbackCandidate.timeoutMs }
+            : {}),
+          // tools defaults to false (2026-11-29 review F1): tool-calling runs
+          // are never replayed on the fallback unless opted in explicitly.
+          ...(llmFallbackCandidate.tools !== undefined
+            ? { tools: llmFallbackCandidate.tools }
+            : {}),
+          ...(llmFallbackCandidate.freeCredit !== undefined
+            ? { freeCredit: llmFallbackCandidate.freeCredit }
             : {}),
         }
       : undefined;

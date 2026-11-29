@@ -132,4 +132,45 @@ describe("llm.fallback config loading", () => {
     const warned = stderrSpy.mock.calls.some((call) => String(call[0]).includes("llm.fallback"));
     expect(warned).toBe(false);
   });
+
+  // 2026-11-29 review F5 / F1 / S2 / S5
+  it("reads llm.fallback.timeoutMs / tools / freeCredit from yaml and splices them into memory.llm", () => {
+    writeConfig([
+      "llm:",
+      '  baseUrl: "https://primary.example/v1"',
+      '  apiKey: "primary-key"',
+      '  model: "primary-model"',
+      "  fallback:",
+      '    baseUrl: "http://127.0.0.1:8001/v1"',
+      '    model: "fb-model"',
+      "    timeoutMs: 90000",
+      "    tools: true",
+      "    freeCredit: true",
+    ]);
+    const cfg = loadGatewayConfig();
+    expect(cfg.llm.fallback).toEqual({
+      baseUrl: "http://127.0.0.1:8001/v1",
+      apiKey: "",
+      model: "fb-model",
+      timeoutMs: 90_000,
+      tools: true,
+      freeCredit: true,
+    });
+    expect(cfg.memory.llm.fallback).toEqual(cfg.llm.fallback);
+  });
+
+  it("fallback.tools stays unset unless written (= tool calls are never replayed on the fallback)", () => {
+    writeConfig([
+      "llm:",
+      '  baseUrl: "https://primary.example/v1"',
+      '  apiKey: "primary-key"',
+      '  model: "primary-model"',
+      "  fallback:",
+      '    baseUrl: "http://127.0.0.1:8001/v1"',
+      '    model: "fb-model"',
+    ]);
+    const cfg = loadGatewayConfig();
+    expect(cfg.llm.fallback && "tools" in cfg.llm.fallback).toBe(false);
+    expect(cfg.llm.fallback && "freeCredit" in cfg.llm.fallback).toBe(false);
+  });
 });

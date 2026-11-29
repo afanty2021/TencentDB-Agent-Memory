@@ -669,11 +669,15 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
           const fbModel = str(fbGroup, "model");
           if (!fbBaseUrl || !fbModel) return undefined;
           const fbTimeoutMs = num(fbGroup, "timeoutMs");
+          const fbTools = bool(fbGroup, "tools");
+          const fbFreeCredit = bool(fbGroup, "freeCredit");
           return {
             baseUrl: fbBaseUrl,
             apiKey: str(fbGroup, "apiKey") ?? "",
             model: fbModel,
             ...(fbTimeoutMs !== undefined ? { timeoutMs: fbTimeoutMs } : {}),
+            ...(fbTools !== undefined ? { tools: fbTools } : {}),
+            ...(fbFreeCredit !== undefined ? { freeCredit: fbFreeCredit } : {}),
           };
         })(),
       };

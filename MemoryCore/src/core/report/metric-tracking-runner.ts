@@ -52,6 +52,11 @@ export interface LLMUsage {
 /** 带 lastUsage side-channel 的 LLMRunner（可选扩展） */
 export interface LLMRunnerWithUsage extends LLMRunner {
   lastUsage?: LLMUsage;
+  /**
+   * 本次 lastUsage 的 credit 系数；0 = 该次产出不计费（如自建本地回落端点，
+   * llm.fallback.freeCredit）。缺省沿用 runner 自身的 multiplier。
+   */
+  lastUsageMultiplier?: number;
 }
 
 /**
@@ -218,17 +223,19 @@ export class MetricTrackingRunner implements LLMRunner {
           let inputTokens: number;
           let outputTokens: number;
 
+          // 用量按实际产出的端点计价（S5）：回落端点可声明不计费。
+          const usageMultiplier = innerWithUsage.lastUsageMultiplier ?? this.multiplier;
           if (innerWithUsage.lastUsage && innerWithUsage.lastUsage.totalTokens > 0) {
             inputTokens = innerWithUsage.lastUsage.promptTokens;
             outputTokens = innerWithUsage.lastUsage.completionTokens;
-            creditValue = computeCredit(inputTokens, outputTokens, this.multiplier);
+            creditValue = computeCredit(inputTokens, outputTokens, usageMultiplier);
           } else {
             // 无精确 token 数时，基于字符长度估算
             const inputChars = (params.prompt?.length ?? 0) + (params.systemPrompt?.length ?? 0);
             const outputChars = text.length;
             inputTokens = Math.ceil(inputChars / 3);
             outputTokens = Math.ceil(outputChars / 3);
-            creditValue = estimateCreditFromChars(inputChars, outputChars, this.multiplier);
+            creditValue = estimateCreditFromChars(inputChars, outputChars, usageMultiplier);
           }
 
           // 统一 round 到 5 位小数（所有上报使用相同数据）

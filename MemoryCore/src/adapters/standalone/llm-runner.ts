@@ -21,6 +21,7 @@ import path from "node:path";
 import { generateText, streamText, tool, stepCountIs, jsonSchema } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
 import { report } from "../../core/report/reporter.js";
+import { attachFallbackFailure, classifyLlmFailure } from "../../core/llm-failure.js";
 import type {
   LLMRunner,
   LLMRunParams,
@@ -90,6 +91,17 @@ export interface StandaloneLLMFallbackConfig {
   model: string;
   /** 该次回落请求的超时毫秒数；缺省继承主端点 timeoutMs。 */
   timeoutMs?: number;
+  /**
+   * 带工具的调用（L2 场景抽取 / L3 画像 / skill 审阅）是否允许回落。
+   * 缺省 false：工具调用整轮不在回落端点上重放。
+   *
+   * 为什么缺省关（2026-11-29 评审 K1）：回落后整轮从头重放——主端点可能已做过
+   * 部分写入；且回落模型在大提示下曾 3/3 只用纯文本作答、零工具调用，调用方却
+   * 按成功处理。工具轮失败时让主端点错误直接上抛，调用方走「失败但不丢资格」。
+   */
+  tools?: boolean;
+  /** 回落端点的用量是否不计 credit（自建本地端点）；缺省 false。 */
+  freeCredit?: boolean;
 }
 
 export interface StandaloneLLMConfig {
@@ -282,6 +294,14 @@ export class StandaloneLLMRunner implements LLMRunner {
    * 不改变 LLMRunner 接口签名。
    */
   lastUsage?: LLMUsage;
+  /**
+   * Side-channel: credit multiplier that applies to `lastUsage` (0 = the
+   * output came from a fallback endpoint configured with freeCredit).
+   * Undefined = default multiplier.
+   */
+  lastUsageMultiplier?: number;
+  /** Per-run request log (structural fields only) — see loggingFetch(). */
+  private requestLog: Array<Record<string, unknown>> = [];
 
   constructor(opts: {
     config: StandaloneLLMConfig;
@@ -315,13 +335,13 @@ export class StandaloneLLMRunner implements LLMRunner {
       `tools=${effectiveEnableTools}${callerProvidedTools ? "(caller)" : ""}, timeout=${timeoutMs}ms`,
     );
 
-    // Create OpenAI-compatible provider via AI SDK
-    // Use "compatible" mode to call /chat/completions (not Responses API),
-    // which works with all OpenAI-compatible backends (DeepSeek, Qwen, etc.)
+    // Create OpenAI-compatible provider via AI SDK. `.chat()` targets
+    // /chat/completions (not the Responses API), which works with all
+    // OpenAI-compatible backends (DeepSeek, Qwen, etc.).
     const provider = createOpenAI({
       baseURL: this.config.baseUrl,
       apiKey: this.config.apiKey,
-      compatibility: "compatible",
+      fetch: this.loggingFetch(params.taskId, "primary"),
     });
 
     // Select tools based on mode + storage
@@ -414,17 +434,33 @@ export class StandaloneLLMRunner implements LLMRunner {
         ? this.config.fallback
         : undefined;
 
+    // K1 (2026-11-29 review): a tool-calling run is replayed from scratch on
+    // the fallback — after the primary may already have written through its
+    // tools — and the fallback answered in plain text on every real L2/L3
+    // prompt so far. Tool runs therefore stay on the primary unless the
+    // fallback explicitly opts in with `tools: true`.
+    const toolsAttached = !!tools && Object.keys(tools).length > 0;
+    const fallbackAllowed = !!fallbackConfig && (!toolsAttached || fallbackConfig.tools === true);
+
+    this.requestLog = [];
     let result: Awaited<ReturnType<typeof attempt>>;
     let activeModel = this.model;
+    let usedFallback = false;
     try {
       result = await attempt(provider, this.model, timeoutMs);
     } catch (err) {
       const primaryMs = Date.now() - runStartMs;
       const primaryErrMsg = err instanceof Error ? err.message : String(err);
       // Caller-requested cancellation is not a transport failure — never fall
-      // back on it. Without a configured fallback this is the legacy failure
-      // path, unchanged.
-      if (params.abortSignal?.aborted || !fallbackConfig) {
+      // back on it. Without a configured (and allowed) fallback this is the
+      // legacy failure path, unchanged.
+      if (params.abortSignal?.aborted || !fallbackAllowed) {
+        if (fallbackConfig && !fallbackAllowed) {
+          this.logger?.warn?.(
+            `${TAG} llm-fallback: not used for a tool-calling run (fallback.tools is not true); ` +
+              `primary error propagates after ${primaryMs}ms`,
+          );
+        }
         this.logger?.error(`${TAG} run() failed after ${primaryMs}ms: ${primaryErrMsg}`);
 
         if (params.instanceId) {
@@ -443,15 +479,26 @@ export class StandaloneLLMRunner implements LLMRunner {
         throw err;
       }
 
+      const primaryFailure = classifyLlmFailure(err);
       this.logger?.warn?.(
         `${TAG} llm-fallback: primary failed after ${primaryMs}ms: ${primaryErrMsg.slice(0, 200)} ` +
           `→ retrying on fallback model=${fallbackConfig.model}`,
       );
+      if (params.instanceId) {
+        report("llm_fallback", {
+          taskId: params.taskId,
+          primaryModel: this.model,
+          fallbackModel: fallbackConfig.model,
+          reason: primaryFailure.kind,
+          httpStatus: primaryFailure.httpStatus ?? null,
+          primaryMs,
+        });
+      }
       activeModel = fallbackConfig.model;
       const fallbackProvider = createOpenAI({
         baseURL: fallbackConfig.baseUrl,
         apiKey: fallbackConfig.apiKey ?? "",
-        compatibility: "compatible",
+        fetch: this.loggingFetch(params.taskId, "fallback"),
       });
       try {
         result = await attempt(
@@ -462,9 +509,13 @@ export class StandaloneLLMRunner implements LLMRunner {
       } catch (fallbackErr) {
         const fallbackErrMsg =
           fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+        attachFallbackFailure(err, classifyLlmFailure(fallbackErr));
         // Aborted mid-fallback: the cancellation, not the stale primary error,
         // is the freshest cause — surface it.
         if (params.abortSignal?.aborted) {
+          this.logger?.warn?.(
+            `${TAG} llm-fallback: cancelled after ${Date.now() - runStartMs - primaryMs}ms on fallback model=${fallbackConfig.model}`,
+          );
           throw fallbackErr;
         }
         const fallbackMs = Date.now() - runStartMs - primaryMs;
@@ -492,6 +543,18 @@ export class StandaloneLLMRunner implements LLMRunner {
     }
 
     const totalMs = Date.now() - runStartMs;
+    usedFallback = activeModel !== this.model;
+    this.lastUsageMultiplier = usedFallback && fallbackConfig?.freeCredit ? 0 : undefined;
+
+    // Per-request structural log (2026-11-29 review S3): request count and
+    // per-request latency are what distinguish "the endpoint hangs" from "the
+    // tool loop ran long" — neither was visible while K1/K3 were live.
+    if (this.requestLog.length > 0) {
+      this.logger?.debug?.(
+        `${TAG} run() requests=${this.requestLog.length}${usedFallback ? " (incl. fallback)" : ""}: ` +
+          this.requestLog.map((r) => JSON.stringify(r)).join(" "),
+      );
+    }
 
     // 暴露 token usage 到 side-channel（供 MetricTrackingRunner 读取）
     // AI SDK 用 inputTokens/outputTokens,我们的内部 LLMUsage 沿用旧命名
@@ -552,6 +615,52 @@ export class StandaloneLLMRunner implements LLMRunner {
     }
 
     return result.text;
+  }
+
+  /**
+   * `fetch` wrapper that records one structural line per upstream request:
+   * endpoint tag, request index, elapsed ms, HTTP status and — for a JSON
+   * (non-stream) success — finish_reason / tool-call count / token usage.
+   * Never records prompt, output or header content.
+   */
+  private loggingFetch(taskId: string, endpoint: "primary" | "fallback") {
+    let index = 0;
+    return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const seq = ++index;
+      const startedMs = Date.now();
+      const entry: Record<string, unknown> = { taskId, endpoint, seq };
+      let stream = false;
+      try {
+        stream = typeof init?.body === "string" && JSON.parse(init.body).stream === true;
+      } catch { /* non-JSON body: treat as non-stream */ }
+      try {
+        const res = await fetch(input, init);
+        entry.status = res.status;
+        entry.ms = Date.now() - startedMs;
+        if (res.ok && !stream) {
+          try {
+            const body = await res.clone().json() as {
+              choices?: Array<{ finish_reason?: string | null; message?: { tool_calls?: unknown[]; reasoning_content?: string } }>;
+              usage?: { prompt_tokens?: number; completion_tokens?: number };
+            };
+            entry.finish = body.choices?.[0]?.finish_reason ?? null;
+            entry.toolCalls = body.choices?.[0]?.message?.tool_calls?.length ?? 0;
+            entry.reasoningChars = body.choices?.[0]?.message?.reasoning_content?.length ?? 0;
+            entry.tokens = body.usage
+              ? { prompt: body.usage.prompt_tokens ?? null, completion: body.usage.completion_tokens ?? null }
+              : null;
+          } catch { /* body not JSON: status + timing are enough */ }
+        }
+        return res;
+      } catch (err) {
+        entry.ms = Date.now() - startedMs;
+        entry.error = err instanceof Error ? err.name : "Error";
+        throw err;
+      } finally {
+        this.requestLog.push(entry);
+        this.logger?.debug?.(`${TAG} request ${JSON.stringify(entry)}`);
+      }
+    };
   }
 }
 
