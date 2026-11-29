@@ -40,6 +40,15 @@ llm:
   model: "deepseek-v3.2"
   maxTokens: 32000
   timeoutMs: 300000
+  # ── 备用端点（2026-11-28：主端点失败[限速/5xx/网络/超时]时对同一请求回落一次；
+  #    仿 Hermes fallback_providers 机制）──
+  # 触发条件=主端点调用抛错且非 caller 取消；双端点全挂时抛主端点错误。
+  # 回滚 = 删除本块并重启网关（无 fallback 配置 = 特性惰性，代码可留）。
+  # 密钥经 env 注入（TDAI_LLM_FALLBACK_API_KEY，落 ~/.hermes/.env），不进仓。
+  fallback:
+    baseUrl: "http://127.0.0.1:8001/v1"
+    apiKey: "${TDAI_LLM_FALLBACK_API_KEY}"
+    model: "Qwen3.6-35B-A3B-4bit"
 
 # ── Memory 引擎配置 ──
 memory:
