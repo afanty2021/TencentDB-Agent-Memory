@@ -317,6 +317,16 @@ export class StatefulPipelineManager {
     }
     const now = Date.now();
     const state = await this.stateBackend.getSessionState(effectiveId, sessionKey, teamId, agentId);
+    // A held L2 chunk keeps its backoff (2026-11-29 L2 chunking): the failing
+    // chunk is the oldest eligible one, so an earlier run only burns another
+    // attempt against it — and shortens the hold streak's reach.
+    if ((state?.l2_hold_until ?? 0) > now) {
+      this.logger?.debug?.(
+        `${TAG} [${effectiveId}/${sessionKey}] L2 timer not advanced: a held-chunk retry is pending ` +
+        `(${Math.round((state!.l2_hold_until! - now) / 1000)}s)`,
+      );
+      return;
+    }
     const lastL2 = state?.l2_last_extraction_time
       ? new Date(state.l2_last_extraction_time).getTime()
       : 0;
@@ -337,7 +347,13 @@ export class StatefulPipelineManager {
   }
 
   /**
-   * L2 完成后设置 maxInterval timer（由 Worker 调用）
+   * L2 完成后设置 maxInterval timer（由 Worker 调用）。
+   *
+   * Same member as advanceL2TimerAfterL1 and the drain follow-up (the scoped
+   * `…:L2_schedule` form): every ordinary L2 timer lives on one member, so
+   * "only move earlier" holds across them. It used to be the bare
+   * `${sessionKey}:L2_schedule` — a second member the others never saw, which
+   * left the maxInterval timer armed next to every timer an L1 completion set.
    */
   async armL2MaxInterval(sessionKey: string, instanceId?: string, teamId?: string, agentId?: string): Promise<void> {
     // teamId/agentId 只进入 timer member 值，不进入 Redis timer ZSET key；Lua 仍是单 key，避免 CROSSSLOT。
@@ -349,8 +365,54 @@ export class StatefulPipelineManager {
     }
     await this.stateBackend.setTimer(
       effectiveId,
-      `${sessionKey}:L2_schedule`,
+      buildPipelineTimerMember(sessionKey, "L2_schedule", { teamId, agentId }),
       Date.now() + this.l2MaxIntervalMs,
+    );
+  }
+
+  /**
+   * Arm the follow-up of an L2 run that stopped early (2026-11-29 L2 chunking;
+   * called by the Worker's cascadeSchedule).
+   *
+   * - "drain": the run spent its chunk budget with eligible records left. The
+   *   next run goes on the ordinary `L2_schedule` member, replacing whatever is
+   *   pending — a later maxInterval timer must not delay the backlog.
+   * - "held-retry": a chunk failed and holds the backlog. Its own `L2_retry`
+   *   member (still classified as an L2 task by the prefix rule), so an L1
+   *   completion advancing `L2_schedule` cannot pull it earlier — the same
+   *   member split the L1 hold policy uses. setTimerIfEarlier: an
+   *   already-pending, sooner retry wins.
+   */
+  async scheduleL2FollowUp(
+    sessionKey: string,
+    instanceId?: string,
+    teamId?: string,
+    agentId?: string,
+    delayMs = 60_000,
+    kind: "drain" | "held-retry" = "drain",
+  ): Promise<void> {
+    if (this.destroyed) return;
+    const effectiveId = instanceId ?? this.defaultInstanceId;
+    if (effectiveId === "__unset__") {
+      this.logger?.error?.(`${TAG} scheduleL2FollowUp called without explicit instanceId (session=${sessionKey})`);
+      return;
+    }
+    const safeDelayMs = Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 60_000;
+    if (kind === "held-retry") {
+      await this.stateBackend.setTimerIfEarlier(
+        effectiveId,
+        buildPipelineTimerMember(sessionKey, "L2_retry", { teamId, agentId }),
+        Date.now() + safeDelayMs,
+      );
+    } else {
+      await this.stateBackend.setTimer(
+        effectiveId,
+        buildPipelineTimerMember(sessionKey, "L2_schedule", { teamId, agentId }),
+        Date.now() + safeDelayMs,
+      );
+    }
+    this.logger?.debug?.(
+      `${TAG} [${effectiveId}/${sessionKey}] L2 ${kind} timer armed (fires in ${Math.round(safeDelayMs / 1000)}s)`,
     );
   }
 

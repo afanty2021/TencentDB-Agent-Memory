@@ -790,6 +790,13 @@ export class CheckpointManager {
    * the service-mode worker never wrote it and read the wall-clock
    * `l2_last_extraction_time` as the cursor instead. That value is kept as a
    * fallback so a store written by older code keeps its position.
+   *
+   * The fallback is only consulted while `last_extraction_updated_time` is
+   * empty. That is exactly a legacy store or a session that never consumed
+   * anything — so no code path may write a wall clock into
+   * `l2_last_extraction_time` without also booking a record cursor: a held
+   * round that consumed nothing and stamped the clock would turn every eligible
+   * record into "already consumed" on the next read.
    */
   getL2Cursor(cp: Checkpoint, sessionKey: string): string | undefined {
     const state = cp.pipeline_states?.[sessionKey];

@@ -99,6 +99,23 @@ export interface PipelineWorkerConfig {
    */
   onL2Complete?: (sessionId: string, instanceId: string, teamId?: string, agentId?: string) => Promise<void>;
   /**
+   * L2 提前收场后的续排回调（2026-11-29 L2 chunking）。
+   *   kind="drain"      —— 块预算用尽、仍有 eligible 记录，delayMs = l2DrainDelayMs；
+   *   kind="held-retry"  —— 某块失败扣住积压，delayMs = runner 给的退避时长。
+   * 由 server.ts 注入 statefulManager.scheduleL2FollowUp。不注入则回落到
+   * onL2Complete（maxInterval 兜底），积压不会失去 timer。
+   */
+  onL2FollowUp?: (
+    sessionId: string,
+    instanceId: string,
+    delayMs: number,
+    kind: "drain" | "held-retry",
+    teamId?: string,
+    agentId?: string,
+  ) => Promise<void>;
+  /** drain 续排延迟 ms (default: 60000)。 */
+  l2DrainDelayMs?: number;
+  /**
    * 分布式锁粒度 (default: "session")
    * - "session": L1/L2 per-session 锁, L3 per-instance 锁 (原行为, 最大并发)
    * - "instance": L1/L2/L3 全部 per-instance 锁 (CR-1 临时缓解: 防止同 instance 不同 session
@@ -147,10 +164,11 @@ interface ParkedTask {
 export class PipelineWorker {
   private backend: IStateBackend;
   private executor: TaskExecutor;
-  private config: Required<Omit<PipelineWorkerConfig, "onDeadLetter" | "onL1Complete" | "onL2Complete" | "permitPool">> & {
+  private config: Required<Omit<PipelineWorkerConfig, "onDeadLetter" | "onL1Complete" | "onL2Complete" | "onL2FollowUp" | "permitPool">> & {
     onDeadLetter?: PipelineWorkerConfig["onDeadLetter"];
     onL1Complete?: PipelineWorkerConfig["onL1Complete"];
     onL2Complete?: PipelineWorkerConfig["onL2Complete"];
+    onL2FollowUp?: PipelineWorkerConfig["onL2FollowUp"];
     permitPool?: PipelineWorkerConfig["permitPool"];
   };
   private logger: Logger;
@@ -283,6 +301,9 @@ export class PipelineWorker {
       onDeadLetter: config?.onDeadLetter,
       onL1Complete: config?.onL1Complete,
       onL2Complete: config?.onL2Complete,
+      // 0 / negative / missing would arm a 0 ms drain — a hot loop.
+      l2DrainDelayMs: config?.l2DrainDelayMs && config.l2DrainDelayMs > 0 ? config.l2DrainDelayMs : 60_000,
+      onL2FollowUp: config?.onL2FollowUp,
       lockGranularity: config?.lockGranularity ?? "session",
       permitPool: config?.permitPool,
     };
@@ -1046,28 +1067,72 @@ export class PipelineWorker {
       // If L2 was skipped (no new L1 records), don't cascade to L3 or arm timer
       if ((task as any)._l2Skipped) {
         this.logger?.debug?.(`${TAG} [${task.instanceId}/${task.sessionId}] L2 skipped (no new data), not arming timer or enqueuing L3`);
+        // Nothing is held any more — a stale backoff must not keep blocking the L2 timer.
+        await this.backend.updateSessionState(task.instanceId, task.sessionId, { l2_hold_until: 0 }, tid, aid);
         return;
       }
 
-      // L2 完成 → 直接入队 L3（携带 trace context 用于跨异步链路关联）
-      // L3 task 也带 team/agent，保锁粒度对齐
-      await this.backend.enqueueTask({
-        // Stable across L2 replay so downstream idempotency keys do not change
-        // when the worker crashes after enqueue but before ACK.
-        id: `L3-${task.id}`,
-        type: "L3",
-        instanceId: task.instanceId,
-        sessionId: task.sessionId,
-        teamId: tid,
-        agentId: aid,
-        priority: 2,
-        data: task.data ? { ...task.data, ...serializeTraceContext() } : { teamId: tid, agentId: aid, ...serializeTraceContext() },
-        createdAt: now,
-      });
+      // What the run produced (2026-11-29 L2 chunking): executeL2 copies the
+      // runner's outcome onto the task. Absent flags = the pre-chunking contract
+      // (one batch, consumed in full).
+      const held = (task as any)._l2Held === true;
+      const hasMore = (task as any)._l2HasMore === true;
+      const rawProcessed = (task as any)._l2Processed;
+      const processed = Number.isFinite(rawProcessed) ? Number(rawProcessed) : 1;
+      const rawRetryDelay = (task as any)._l2RetryDelayMs;
+      const retryDelayMs = Number.isFinite(rawRetryDelay) && rawRetryDelay > 0 ? Number(rawRetryDelay) : 60_000;
+
+      // L3 for what this run consumed. A held round that consumed nothing
+      // produced nothing for it, and its backlog waits on the retry timer.
+      if (held && processed === 0) {
+        this.logger?.debug?.(
+          `${TAG} [${task.instanceId}/${task.sessionId}] L2 held with zero progress (hold backoff ${Math.round(retryDelayMs / 1000)}s) → L3 not enqueued`,
+        );
+      } else {
+        // L2 完成 → 直接入队 L3（携带 trace context 用于跨异步链路关联）
+        // L3 task 也带 team/agent，保锁粒度对齐
+        await this.backend.enqueueTask({
+          // Stable across L2 replay so downstream idempotency keys do not change
+          // when the worker crashes after enqueue but before ACK.
+          id: `L3-${task.id}`,
+          type: "L3",
+          instanceId: task.instanceId,
+          sessionId: task.sessionId,
+          teamId: tid,
+          agentId: aid,
+          priority: 2,
+          data: task.data ? { ...task.data, ...serializeTraceContext() } : { teamId: tid, agentId: aid, ...serializeTraceContext() },
+          createdAt: now,
+        });
+      }
       await this.backend.updateSessionState(task.instanceId, task.sessionId, {
-        l2_pending_l1_count: 0,
-        l2_last_extraction_time: new Date().toISOString(),
+        l2_pending_l1_count: held ? 1 : 0,
+        // "Last extraction" is a fact only when something was extracted. A held
+        // round that consumed nothing must NOT stamp the wall clock here: while
+        // a session has no record cursor yet, executeL2's legacy fallback reads
+        // this field as the cursor, and a fresh wall clock would mark every
+        // eligible record as consumed — the retry would then find nothing and
+        // the backlog would be orphaned as "L2 skipped (no new data)".
+        ...(processed > 0 ? { l2_last_extraction_time: new Date().toISOString() } : {}),
+        // While the held chunk's backoff runs, L1 completions must not pull L2 earlier.
+        l2_hold_until: held ? now + retryDelayMs : 0,
       }, tid, aid);
+
+      if (held || hasMore) {
+        // The run stopped early (2026-11-29 L2 chunking): a chunk failed and
+        // holds the backlog (retry on the runner's backoff), or the chunk budget
+        // ran out with eligible records left (drain after l2DrainDelayMs).
+        const delayMs = held ? retryDelayMs : this.config.l2DrainDelayMs;
+        if (this.config.onL2FollowUp) {
+          await this.config.onL2FollowUp(task.sessionId, task.instanceId, delayMs, held ? "held-retry" : "drain", tid, aid);
+          this.logger?.debug?.(
+            `${TAG} [${task.instanceId}/${task.sessionId}] L2 ${held ? `held (hold backoff ${Math.round(delayMs / 1000)}s)` : `hasMore (drain in ${Math.round(delayMs / 1000)}s)`} → follow-up timer armed`,
+          );
+          return;
+        }
+        // No follow-up hook (other hosts): fall through to the maxInterval fallback.
+      }
+
       // onL2Complete 由 server.ts 注入 statefulManager.armL2MaxInterval。
       // 失败必须传播，避免 ACK 后永久失去 maxInterval 兜底 timer。
       if (this.config.onL2Complete) {
@@ -1195,6 +1260,7 @@ export class PipelineWorker {
       const aid = task.agentId ?? (task.data as any)?.agentId;
       await this.backend.removeTimer(task.instanceId, buildPipelineTimerMember(task.sessionId, "L1_idle", { teamId: tid, agentId: aid }));
       await this.backend.removeTimer(task.instanceId, buildPipelineTimerMember(task.sessionId, "L2_schedule", { teamId: tid, agentId: aid }));
+      await this.backend.removeTimer(task.instanceId, buildPipelineTimerMember(task.sessionId, "L2_retry", { teamId: tid, agentId: aid }));
     } catch { /* best effort */ }
 
     obsLogger.error("core.task.dead_letter", {
@@ -1219,6 +1285,9 @@ export class PipelineWorker {
     delete replacement._stream;
     delete (replacement as any)._l2Skipped;
     delete (replacement as any)._l2HasMore;
+    delete (replacement as any)._l2Held;
+    delete (replacement as any)._l2RetryDelayMs;
+    delete (replacement as any)._l2Processed;
     delete (replacement as any)._l2LatestCursor;
     delete (replacement as any)._l2ProfileScopes;
     delete (replacement as any)._deferredEnqueue;

@@ -123,6 +123,21 @@ describe("MemoryPipelineManager.runL2 — drain and held-retry scheduling", () =
     expect(h.l3).not.toHaveBeenCalled();
   });
 
+  it("a zero-progress held round leaves l2_last_extraction_time alone (the legacy cursor fallback must not read a fresh wall clock)", async () => {
+    const held = harness(vi.fn(async (_key: string, _cursor?: string) => ({ held: true, holdCount: 1, heldRetryDelayMs: 60_000, processed: 0 })), { drainDelaySeconds: 7 });
+    await held.t.runL2(KEY);
+    expect(held.t.sessionStates.get(KEY)!.l2_last_extraction_time).toBe("");
+    expect(held.persisted.at(-1)?.[KEY]?.l2_last_extraction_time).toBe("");
+
+    // A chunk consumed before the hold is an extraction → stamped.
+    const progressed = harness(vi.fn(async (_key: string, _cursor?: string, hooks?: L2RunHooks) => {
+      hooks?.onCursorAdvanced?.(C1);
+      return { latestCursor: C1, held: true, holdCount: 1, heldRetryDelayMs: 60_000, processed: 20 };
+    }), { drainDelaySeconds: 7 });
+    await progressed.t.runL2(KEY);
+    expect(progressed.t.sessionStates.get(KEY)!.l2_last_extraction_time).not.toBe("");
+  });
+
   it("a held chunk after a consumed one keeps the consumed chunk's cursor and still triggers L3", async () => {
     const runner = vi.fn(async (_key: string, _cursor?: string, hooks?: L2RunHooks) => {
       hooks?.onCursorAdvanced?.(C1);

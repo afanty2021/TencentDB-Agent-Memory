@@ -29,6 +29,12 @@ export interface PipelineSessionState {
   l2_pending_l1_count: number;
   warmup_threshold: number;
   l2_last_extraction_time: string;
+  /**
+   * Epoch ms until which a held L2 chunk's retry backoff holds (2026-11-29 L2
+   * chunking). While it is in the future, an L1 completion must not advance the
+   * L2 timer: new records do not help the chunk that keeps failing.
+   */
+  l2_hold_until?: number;
 }
 
 export const DEFAULT_PIPELINE_STATE: PipelineSessionState = {

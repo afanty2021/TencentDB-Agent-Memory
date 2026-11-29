@@ -50,6 +50,7 @@ import type {
   GatewayErrorResponse,
 } from "./types.js";
 import type { Logger } from "../core/types.js";
+import type { MemoryTdaiConfig } from "../config.js";
 import { InstanceConfigProvider } from "../core/instance-config-provider.js";
 import type { VdbConfig, MongoConfig } from "../core/instance-config-provider.js";
 import { wrapWithTrace } from "../core/report/trace-middleware.js";
@@ -131,7 +132,7 @@ import type { TaskPayload } from "../core/state/types.js";
 import type { TaskExecutor } from "../services/pipeline-worker.js";
 import type { IStateBackend } from "../core/state/types.js";
 import type { TimerScanner } from "../services/timer-scanner.js";
-import type { PipelineWorker } from "../services/pipeline-worker.js";
+import type { PipelineWorker, PipelineWorkerConfig } from "../services/pipeline-worker.js";
 import type { StatefulPipelineManager } from "../utils/stateful-pipeline-manager.js";
 import type { PipelineLogger } from "../utils/pipeline-factory.js";
 import { parsePipelineTimerMember } from "../core/state/timer-member.js";
@@ -306,6 +307,39 @@ function safeEqual(a: string, b: string): boolean {
   const bb = Buffer.from(b, "utf-8");
   if (ab.length !== bb.length) return false;
   return timingSafeEqual(ab, bb);
+}
+
+/**
+ * Delay of the L2 drain follow-up (2026-11-29 L2 chunking): an L2 run that
+ * spent its chunk budget with eligible records left re-runs after this.
+ * ≤ 0 or missing → 60 s (a 0 ms drain would be a hot loop).
+ */
+function l2DrainDelayMs(memory: Pick<MemoryTdaiConfig, "pipeline">): number {
+  const seconds = memory.pipeline.l2DrainDelaySeconds;
+  return Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds * 1000) : 60_000;
+}
+
+/**
+ * The hooks and knobs the gateway hands to the pipeline worker. Exported so the
+ * live-like harness (l2-chunk-drain.test.ts) wires its worker exactly like the
+ * gateway does instead of restating the bindings.
+ */
+export function buildPipelineWorkerHooks(
+  statefulManager: Pick<StatefulPipelineManager, "advanceL2TimerAfterL1" | "armL2MaxInterval" | "scheduleL2FollowUp">,
+  memory: Pick<MemoryTdaiConfig, "pipeline">,
+): Pick<PipelineWorkerConfig, "onL1Complete" | "onL2Complete" | "onL2FollowUp" | "l2DrainDelayMs"> {
+  return {
+    // L1 完成后推进 L2 timer（快路径：L1完成 → delay秒后触发L2）
+    onL1Complete: (sessionId, instanceId, teamId, agentId) =>
+      statefulManager.advanceL2TimerAfterL1(sessionId, instanceId, teamId, agentId),
+    // L2 完成后设置 maxInterval 兜底 timer
+    onL2Complete: (sessionId, instanceId, teamId, agentId) =>
+      statefulManager.armL2MaxInterval(sessionId, instanceId, teamId, agentId),
+    // L2 提前收场（块预算用尽仍有积压 → drain 续排；某块失败 → 退避重试）
+    onL2FollowUp: (sessionId, instanceId, delayMs, kind, teamId, agentId) =>
+      statefulManager.scheduleL2FollowUp(sessionId, instanceId, teamId, agentId, delayMs, kind),
+    l2DrainDelayMs: l2DrainDelayMs(memory),
+  };
 }
 
 // ============================
@@ -2263,10 +2297,8 @@ export class TdaiGateway {
       parkedClaimHeartbeatMs: this.config.worker.parkedClaimHeartbeatMs,
       lockRetryConcurrency: this.config.worker.lockRetryConcurrency,
       maxParkedTasks: this.config.worker.maxParkedTasks,
-      // L1 完成后推进 L2 timer（快路径：L1完成 → delay秒后触发L2）
-      onL1Complete: statefulManager.advanceL2TimerAfterL1.bind(statefulManager),
-      // L2 完成后设置 maxInterval 兜底 timer
-      onL2Complete: statefulManager.armL2MaxInterval.bind(statefulManager),
+      // L1 完成后推进 L2 timer / L2 完成后的 maxInterval 兜底 / L2 提前收场的续排与退避
+      ...buildPipelineWorkerHooks(statefulManager, this.config.memory),
       // 与 skill worker 共享的节点级并发上限
       permitPool: this.workerPermitPool ?? undefined,
     }, this.logger);
@@ -3379,6 +3411,26 @@ export class TdaiGateway {
         // Mark task as skipped if L2 had no new records to process
         if (result.skipped) {
           (task as any)._l2Skipped = true;
+        }
+
+        // Hand the run's outcome to cascadeSchedule (2026-11-29 L2 chunking):
+        // it enqueues L3 only for what was consumed and arms the follow-up
+        // timer — a backoff for a held chunk, a drain while records remain.
+        const l2Processed = result.processed ?? 0;
+        (task as any)._l2Held = result.held === true;
+        (task as any)._l2RetryDelayMs = result.heldRetryDelayMs;
+        (task as any)._l2HasMore = result.hasMore === true;
+        (task as any)._l2Processed = l2Processed;
+        if (result.held) {
+          gateway.logger.warn(
+            `[executor] L2 held: session ${task.sessionId} hold=${result.holdCount ?? 1} — ` +
+            `retry in ${Math.round((result.heldRetryDelayMs ?? 60_000) / 1000)}s (${l2Processed} record(s) consumed this run, no drain)`,
+          );
+        } else if (result.hasMore) {
+          gateway.logger.info(
+            `[executor] L2 chunk budget spent: session ${task.sessionId} consumed ${l2Processed} record(s), ` +
+            `eligible records remain — draining in ${Math.round(l2DrainDelayMs(gateway.config.memory) / 1000)}s`,
+          );
         }
 
         // Report credit + new scenes as memory

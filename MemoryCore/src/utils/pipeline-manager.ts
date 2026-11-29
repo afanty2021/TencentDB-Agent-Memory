@@ -1109,8 +1109,15 @@ export class MemoryPipelineManager {
     }
 
     state.last_extraction_time = new Date().toISOString();
-    state.l2_last_extraction_time = new Date().toISOString();
     this.l2LastRunTime.set(sessionKey, now);
+    // "Last extraction" is a fact only when something was extracted: a held
+    // round that consumed nothing must not stamp the wall clock into
+    // l2_last_extraction_time. The service-mode cursor read falls back to that
+    // field while a session has no record cursor yet, and a fresh wall clock
+    // there would orphan the backlog (same rule as the worker's cascadeSchedule).
+    if (!result?.held || (result.processed ?? 0) > 0) {
+      state.l2_last_extraction_time = new Date().toISOString();
+    }
 
     // Advance cursor using the record timestamp returned by the runner
     if (result?.latestCursor) {
