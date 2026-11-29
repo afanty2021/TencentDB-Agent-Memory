@@ -89,6 +89,14 @@ memory:
   persona:
     triggerEveryN: 50
     maxScenes: 15
+    # ── 场景体积治理（2026-11-29 L2 分块）──
+    # 场景正文（去 META）超过 sceneMaxChars 的文件，在抽取成功后由一次纯文本 LLM
+    # 调用压缩：每轮最多 3 个、最大的先；META 原样保留；输出为空 / 带 META 标记 /
+    # 没变短 / 仍超限 / LLM 失败都保留原文件。0 关闭。
+    # prompt 要求每个场景 1500 字符；live 曾长到 46k——一次 read 就是 +43k 上下文
+    # tokens，整文件回写跑不完。存量用 scripts/condense-scenes 一次性处理。
+    sceneMaxChars: 6000
+    sceneCondenseTargetChars: 2500   # 压缩目标字符数（sceneMaxChars=0 时忽略）
 
   pipeline:
     everyNConversations: 5
@@ -97,6 +105,16 @@ memory:
     l2DelayAfterL1Seconds: 90
     l2MinIntervalSeconds: 900
     l2MaxIntervalSeconds: 3600
+    # ── L2 输入分块（2026-11-29 L2 分块）──
+    # 一次场景抽取最多喂多少条 L1 记录（与边界记录 updated_time 相同的兄弟记录
+    # 一并纳入，可能略超）。缺省 20 = extraction.maxMemoriesPerSession：常态不分块，
+    # 只切积压。<= 0 关闭分块。游标 = 已消费记录的最大 updated_time，每块成功即
+    # 记账（checkpoint pipeline_states.<key>.last_extraction_updated_time）。
+    l2MaxRecordsPerChunk: 20
+    # 单个 L2 任务最多跑几块，剩余的交给续排任务（限单任务持锁时长）。
+    l2MaxChunksPerRun: 3
+    # 仍有积压时隔多少秒续排下一个 L2 任务。
+    l2DrainDelaySeconds: 60
 
   recall:
     enabled: true
