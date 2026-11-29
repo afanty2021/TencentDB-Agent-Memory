@@ -15,7 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { MemoryTdaiConfig } from "../config.js";
 import { MemoryPipelineManager } from "./pipeline-manager.js";
-import type { L2Runner, L3Runner } from "./pipeline-manager.js";
+import type { L2RunHooks, L2Runner, L3Runner } from "./pipeline-manager.js";
 import { SessionFilter } from "./session-filter.js";
 import { extractL1Memories } from "../core/record/l1-extractor.js";
 import { readConversationMessagesGroupedBySessionId } from "../core/conversation/l0-recorder.js";
@@ -65,6 +65,7 @@ import {
 } from "../core/profile/profile-sync.js";
 import { createScopedStorageAdapter, scopeProfileStorageView, StorageAdapter } from "../core/storage/adapter.js";
 import type { Logger } from "../core/types.js";
+import type { L2CursorStore } from "./l2-chunk-policy.js";
 
 const TAG = "[memory-tdai] [pipeline-factory]";
 
@@ -812,11 +813,19 @@ export function createL2Runner(opts: {
    * service 模式下必须提供，否则同instance 的多节点并发会丢失计数器修复结果。
    */
   checkpointLock?: import("./checkpoint.js").CheckpointLockOptions;
+  /**
+   * Durable L2 progress (2026-11-29 L2 chunking). The runner advances the
+   * record-timestamp cursor after every consumed chunk. Without a store the
+   * runner still works, but holds are never counted — bind one wherever a run
+   * can be retried (checkpointL2CursorStore).
+   */
+  cursorStore?: L2CursorStore;
 }): L2Runner {
   const { pluginDataDir, cfg, openclawConfig, vectorStore, logger, instanceId, llmRunner, storage, checkpointLock } = opts;
+  const cursorStore: L2CursorStore = opts.cursorStore ?? { advance: async () => {}, hold: async () => 1 };
   let profileBaseline = new Map<string, { version: number; contentMd5: string; createdAtMs: number }>();
 
-  return async (sessionKey: string, cursor?: string) => {
+  return async (sessionKey: string, cursor?: string, hooks?: L2RunHooks) => {
     const profileFilter = parseProfileL2Key(sessionKey);
     logger.debug?.(
       `${TAG} [L2] session=${sessionKey}, profile=${profileFilter ? buildIsolationScope(profileFilter) : "(legacy-session)"}, updatedAfter=${cursor ?? "(full)"}`,
@@ -1041,6 +1050,12 @@ export function createL2Runner(opts: {
 
     if (processedTotal > 0) {
       const latestCursor = records.reduce((latest, r) => r.updatedAt > latest ? r.updatedAt : latest, "");
+      // Record-timestamp cursor (2026-11-29 L2 chunking): booked durably here so
+      // the service-mode worker stops reading the wall-clock l2_last_extraction_time
+      // as "everything older is consumed". The mirror hook fires only after the
+      // durable write.
+      await cursorStore.advance(sessionKey, latestCursor);
+      await hooks?.onCursorAdvanced?.(latestCursor);
       logger.debug?.(`${TAG} [L2] Extraction complete: processed=${processedTotal}, latestCursor=${latestCursor}`);
       return { latestCursor: latestCursor || undefined };
     }

@@ -27,6 +27,7 @@
 import { randomBytes } from "node:crypto";
 import type { StorageAdapter } from "../core/storage/adapter.js";
 import { StoragePaths } from "../core/storage/types.js";
+import type { L2CursorStore } from "./l2-chunk-policy.js";
 
 // ============================
 // Types
@@ -55,6 +56,16 @@ export interface RunnerSessionState {
    * failing batch can block a session's L1 — see l1-hold-policy.ts.
    */
   l1_hold_count: number;
+
+  // ═══ L2 — chunked scene extraction (2026-11-29) ═══
+  /**
+   * Consecutive held L2 chunks at `l2_hold_cursor` (LLM failure, or a run that
+   * changed no file — cursor not advanced). Reset whenever the L2 cursor moves.
+   * Bounds how long a failing chunk can block a scope's L2 — see l2-chunk-policy.ts.
+   */
+  l2_hold_count: number;
+  /** The L2 cursor (max updated_time of consumed records) the hold streak is pinned to. */
+  l2_hold_cursor: string;
 }
 
 /**
@@ -119,6 +130,8 @@ const DEFAULT_RUNNER_STATE: RunnerSessionState = {
   last_l1_cursor: 0,
   last_scene_name: "",
   l1_hold_count: 0,
+  l2_hold_count: 0,
+  l2_hold_cursor: "",
 };
 
 const DEFAULT_PIPELINE_STATE: PipelineSessionState = {
@@ -664,15 +677,26 @@ export class CheckpointManager {
    * Values may be partial: on load (and in `mutate`) every entry is spread over
    * the previous value, and `read()` re-applies DEFAULT_PIPELINE_STATE, so a
    * one-field patch (e.g. the durable L2 cursor) never loses sibling fields.
+   *
+   * The L2 cursor (`last_extraction_updated_time`) is also booked per chunk by
+   * the runner (markL2ChunkComplete, 2026-11-29 L2 chunking). The standalone
+   * persister hands over whole in-memory session states; a snapshot taken
+   * before such a booking carries the old position and must not roll it back —
+   * the field merges monotonically, like the L1 cursor does.
    */
   async mergePipelineStates(states: Record<string, Partial<PipelineSessionState>>): Promise<void> {
     await this.mutate((cp) => {
       if (!cp.pipeline_states) cp.pipeline_states = {};
       for (const [key, pState] of Object.entries(states)) {
-        cp.pipeline_states[key] = {
+        const merged: PipelineSessionState = {
           ...cp.pipeline_states[key],
           ...pState,
         };
+        const booked = cp.pipeline_states[key]?.last_extraction_updated_time;
+        if (booked && (merged.last_extraction_updated_time ?? "") < booked) {
+          merged.last_extraction_updated_time = booked;
+        }
+        cp.pipeline_states[key] = merged;
       }
     });
   }
@@ -751,6 +775,87 @@ export class CheckpointManager {
     const holdCount = this.getRunnerState(cp, sessionKey).l1_hold_count ?? 0;
     this.logger.info(
       `[checkpoint] recordL1Hold session=${sessionKey}: hold=${holdCount}, stored=${added} (cursor unchanged)`,
+    );
+    return holdCount;
+  }
+
+  // ============================
+  // L2-specific methods (chunked scene extraction, 2026-11-29)
+  // ============================
+
+  /**
+   * The durable L2 cursor of a session key: the max `updated_time` of the
+   * records its scene extraction consumed. Stored in the pre-existing
+   * `last_extraction_updated_time`, which the standalone pipeline always used —
+   * the service-mode worker never wrote it and read the wall-clock
+   * `l2_last_extraction_time` as the cursor instead. That value is kept as a
+   * fallback so a store written by older code keeps its position.
+   */
+  getL2Cursor(cp: Checkpoint, sessionKey: string): string | undefined {
+    const state = cp.pipeline_states?.[sessionKey];
+    return state?.last_extraction_updated_time || state?.l2_last_extraction_time || undefined;
+  }
+
+  /**
+   * Mark one L2 chunk consumed: advance `last_extraction_updated_time`
+   * monotonically to the chunk's newest record `updated_time` and end the hold
+   * streak. Counterpart of markL1ExtractionComplete for L2.
+   *
+   * The next chunk is read with `updated_time > cursor`, so this must only ever
+   * be called with the boundary of records that were actually consumed.
+   *
+   * @returns true iff the cursor moved (a stale write is ignored, never a rollback)
+   */
+  async markL2ChunkComplete(sessionKey: string, cursor: string): Promise<boolean> {
+    let advanced = false;
+    let regressed = false;
+    await this.mutate((cp) => {
+      const state = this.getPipelineState(cp, sessionKey);
+      // Monotonic, same as the L1 cursor: the value is derived from an
+      // unlocked pre-run read, so a concurrent advance must never be rolled back.
+      if (cursor > state.last_extraction_updated_time) {
+        state.last_extraction_updated_time = cursor;
+        advanced = true;
+      } else if (cursor < state.last_extraction_updated_time) {
+        regressed = true;
+      }
+      // The cursor moved (or the chunk was abandoned past it): the hold streak ends.
+      const runner = this.getRunnerState(cp, sessionKey);
+      runner.l2_hold_count = 0;
+      runner.l2_hold_cursor = "";
+    });
+    if (regressed) {
+      this.logger.warn?.(
+        `[checkpoint] markL2ChunkComplete session=${sessionKey}: stale cursor ${cursor} < persisted value, ` +
+        `kept the newer one (concurrent advance detected; no rollback)`,
+      );
+    }
+    this.logger.info(
+      `[checkpoint] markL2ChunkComplete session=${sessionKey}: cursor=${cursor}${advanced ? "" : " (unchanged)"}`,
+    );
+    return advanced;
+  }
+
+  /**
+   * Record a held L2 chunk: bump `l2_hold_count` WITHOUT touching the cursor.
+   * The streak is pinned to the chunk-start cursor — once the cursor moves
+   * (the chunk was consumed or abandoned) a hold at the new position starts over.
+   *
+   * @returns the hold count at this cursor (1-based)
+   */
+  async recordL2Hold(sessionKey: string, chunkStartCursor: string): Promise<number> {
+    const cp = await this.mutate((cp) => {
+      const runner = this.getRunnerState(cp, sessionKey);
+      if (runner.l2_hold_cursor !== chunkStartCursor) {
+        runner.l2_hold_cursor = chunkStartCursor;
+        runner.l2_hold_count = 1;
+      } else {
+        runner.l2_hold_count = (runner.l2_hold_count ?? 0) + 1;
+      }
+    });
+    const holdCount = this.getRunnerState(cp, sessionKey).l2_hold_count ?? 1;
+    this.logger.info(
+      `[checkpoint] recordL2Hold session=${sessionKey}: hold=${holdCount} (cursor unchanged)`,
     );
     return holdCount;
   }
@@ -842,4 +947,17 @@ export class CheckpointManager {
     });
   }
 
+}
+
+/**
+ * Bind an L2CursorStore to a CheckpointManager (durable file/storage-backed
+ * cursor). Lock errors propagate — see CheckpointLockUnavailableError.
+ */
+export function checkpointL2CursorStore(checkpoint: CheckpointManager): L2CursorStore {
+  return {
+    advance: async (sessionKey, cursor) => {
+      await checkpoint.markL2ChunkComplete(sessionKey, cursor);
+    },
+    hold: (sessionKey, cursor) => checkpoint.recordL2Hold(sessionKey, cursor),
+  };
 }

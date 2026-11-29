@@ -77,6 +77,7 @@
  */
 
 import type { PipelineSessionState } from "./checkpoint.js";
+import type { L2ChunkAbandonReason } from "./l2-chunk-policy.js";
 import { SessionFilter } from "./session-filter.js";
 import { ManagedTimer } from "./managed-timer.js";
 import { SerialQueue } from "./serial-queue.js";
@@ -178,15 +179,56 @@ export type L1Runner = (params: {
 }) => Promise<L1RunnerResult | void>;
 
 /** Result returned by the L2 extraction runner. */
+/** Why a held L2 chunk was given up on — see l2-chunk-policy.ts. */
+export type { L2ChunkAbandonReason };
+
+/**
+ * Result of one L2 runner invocation. One invocation may consume several
+ * chunks (2026-11-29 L2 chunking); `latestCursor` is the newest record
+ * `updated_time` actually consumed.
+ */
 export interface L2RunnerResult {
   /** The latest `updated_at` cursor from the processed batch. */
   latestCursor?: string;
   /** True if no new records were found and extraction was skipped. */
   skipped?: boolean;
+  /** Eligible records remain past `latestCursor` — drain with a follow-up run. */
+  hasMore?: boolean;
+  /**
+   * A chunk failed (LLM error/timeout, or no file changed) and the cursor was
+   * NOT advanced past it. Never combined with hasMore: no drain on a failure.
+   */
+  held?: boolean;
+  /** Consecutive held chunks at the held chunk's start cursor (1-based). */
+  holdCount?: number;
+  heldRetryDelayMs?: number;
+  /** True iff a held chunk was given up on (cursor advanced past it). */
+  abandoned?: boolean;
+  abandonReason?: L2ChunkAbandonReason;
+  /** Records consumed this run (0 when every chunk held). */
+  processed?: number;
 }
 
-/** L2 extraction runner — processes a single session's records. */
-export type L2Runner = (sessionKey: string, cursor?: string) => Promise<L2RunnerResult | void>;
+/** What TdaiCore.runL2WithStore reports back to the service-mode executor. */
+export type L2RunOutcome = Required<Pick<L2RunnerResult, "skipped" | "hasMore" | "held" | "abandoned">>
+  & L2RunnerResult
+  & { creditUsed: number };
+
+/**
+ * Per-run notifications from the L2 runner. `onCursorAdvanced` fires only
+ * AFTER the chunk's cursor was booked durably (L2CursorStore.advance), so a
+ * mirror can never run ahead of the truth.
+ */
+export interface L2RunHooks {
+  onCursorAdvanced?: (cursor: string) => void | Promise<void>;
+}
+
+/** L2 extraction runner — processes a single session's records, chunk by chunk. */
+export type L2Runner = (
+  sessionKey: string,
+  cursor?: string,
+  hooks?: L2RunHooks,
+) => Promise<L2RunnerResult | void>;
 
 /** L3 runner — generates persona from all sessions' scene data. */
 export type L3Runner = () => Promise<void>;

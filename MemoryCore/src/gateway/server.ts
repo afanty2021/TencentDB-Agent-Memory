@@ -3328,20 +3328,20 @@ export class TdaiGateway {
           }
         }
 
-        // Read L2 cursor from session state (l2_last_extraction_time)
-        // This ensures L2 only processes L1 records created after the last extraction.
+        // Read the L2 cursor: the max updated_time of the records the previous
+        // runs consumed (2026-11-29 L2 chunking). State backend first, then the
+        // scoped checkpoint (written after every chunk by runL2WithStore). Both
+        // fall back to the legacy wall-clock l2_last_extraction_time so a store
+        // written by older code keeps its position.
         let cursor: string | undefined;
         if (gateway.stateBackend) {
           const state = await gateway.stateBackend.getSessionState(instanceId, task.sessionId, teamId, agentId);
-          if (state?.l2_last_extraction_time) {
-            cursor = state.l2_last_extraction_time;
-          }
+          cursor = state?.last_extraction_updated_time || state?.l2_last_extraction_time || undefined;
         }
         if (!cursor) {
-          // Fresh restart: the in-memory state backend lost l2_last_extraction_time.
-          // Seed from the durable scoped checkpoint (written by runL2WithStore) so
-          // the first L2 is the usual incremental run, not a single un-batched
-          // full scan over every L1 record of the scope (2026-11-29 remediation).
+          // Fresh restart with an in-memory state backend: seed from the durable
+          // scoped checkpoint so the first L2 resumes where the last chunk left
+          // off instead of becoming one full-scan request.
           const seedStorage = await resolveStorage(task);
           cursor = await core.getL2CursorSeed(task.sessionId, resolveRunScope(instanceId), seedStorage ?? undefined);
           if (cursor) {
@@ -3365,7 +3365,16 @@ export class TdaiGateway {
           } catch { /* ok */ }
         }
 
-        const result = await core.runL2WithStore(task.sessionId, store, storage ?? undefined, cursor, resolveRunScope(instanceId));
+        // hooks before scope: the RunScope stays the LAST argument (buildTaskExecutor contract).
+        const result = await core.runL2WithStore(task.sessionId, store, storage ?? undefined, cursor, {
+          onCursorAdvanced: async (advanced) => {
+            // Mirror the durable cursor so the next run reads it from the state
+            // backend without touching the checkpoint.
+            await gateway.stateBackend?.updateSessionState(
+              instanceId, task.sessionId, { last_extraction_updated_time: advanced }, teamId, agentId,
+            );
+          },
+        }, resolveRunScope(instanceId));
 
         // Mark task as skipped if L2 had no new records to process
         if (result.skipped) {

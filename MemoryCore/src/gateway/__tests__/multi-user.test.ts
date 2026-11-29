@@ -686,7 +686,8 @@ describe("run*WithStore RunScope (per-user store runs)", () => {
       const scope = { dataDir: path.join(baseDir, "users", "walnut"), cfg: scopedCfg };
 
       await core.runL1WithStore("s1", store, undefined as never, undefined, undefined, scope);
-      await core.runL2WithStore("s1", store, undefined, undefined, scope);
+      // L2 takes a hooks object (cursor mirror) before the scope; the scope stays last.
+      await core.runL2WithStore("s1", store, undefined, undefined, undefined, scope);
       await core.runL3WithStore(store, undefined, scope);
 
       expect(l1).toHaveLength(1);

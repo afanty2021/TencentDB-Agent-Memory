@@ -49,7 +49,8 @@ import {
   createL3Runner,
 } from "../utils/pipeline-factory.js";
 import { MemoryPipelineManager } from "../utils/pipeline-manager.js";
-import { CheckpointManager } from "../utils/checkpoint.js";
+import { CheckpointManager, checkpointL2CursorStore } from "../utils/checkpoint.js";
+import type { L2RunHooks, L2RunOutcome } from "../utils/pipeline-manager.js";
 import { SessionFilter } from "../utils/session-filter.js";
 import { StandaloneLLMRunner, StandaloneLLMRunnerFactory } from "../adapters/standalone/llm-runner.js";
 import type { StandaloneLLMFallbackConfig } from "../adapters/standalone/llm-runner.js";
@@ -811,7 +812,7 @@ export class TdaiCore {
     this.scheduler.setPersister(createPersister(this.dataDir, this.logger, this.storage));
 
     // L2 runner
-    this.scheduler.setL2Runner(async (sessionKey: string, cursor?: string) => {
+    this.scheduler.setL2Runner(async (sessionKey: string, cursor?: string, hooks?: L2RunHooks) => {
       const l2Runner = createL2Runner({
         pluginDataDir: this.dataDir,
         cfg: this.cfg,
@@ -821,8 +822,11 @@ export class TdaiCore {
         instanceId: this.instanceId,
         llmRunner: l2l3LlmRunner,
         storage: this.storage,
+        // Root (not per-scope) checkpoint: the cursor lives in
+        // pipeline_states[sessionKey], which the persister below also writes.
+        cursorStore: checkpointL2CursorStore(new CheckpointManager(this.dataDir, this.logger, this.storage)),
       });
-      return l2Runner(sessionKey, cursor);
+      return l2Runner(sessionKey, cursor, hooks);
     });
 
     // L3 runner
@@ -1184,8 +1188,20 @@ export class TdaiCore {
 
   /**
    * Run L2 scene extraction using an externally provided Store.
+   *
+   * Progress is booked per chunk (2026-11-29 L2 chunking): the runner gets an
+   * L2CursorStore bound to the scoped checkpoint and advances the record
+   * cursor after every consumed chunk; `hooks.onCursorAdvanced` fires after the
+   * durable write so the caller can mirror it (e.g. into the state backend).
    */
-  async runL2WithStore(sessionKey: string, store: IMemoryStore, storage?: StorageAdapter, cursor?: string, scope?: RunScope): Promise<{ creditUsed: number; skipped: boolean }> {
+  async runL2WithStore(
+    sessionKey: string,
+    store: IMemoryStore,
+    storage?: StorageAdapter,
+    cursor?: string,
+    hooks?: { onCursorAdvanced?: (cursor: string) => Promise<void> },
+    scope?: RunScope,
+  ): Promise<L2RunOutcome> {
     const useStandaloneRunner = this.cfg.llm.enabled || this.hostAdapter.hostType !== "openclaw";
     const openclawConfig = (!useStandaloneRunner && this.hostAdapter.hostType === "openclaw")
       ? (this.hostAdapter as { getOpenClawConfig?(): unknown }).getOpenClawConfig?.()
@@ -1209,6 +1225,10 @@ export class TdaiCore {
       ? trackingFactory.createRunner({ enableTools: true })
       : undefined;
 
+    // Durable cursor on the scoped checkpoint. A write that fails to persist
+    // rejects the run: scene files may have changed, but a run whose progress
+    // was not booked must be retried from the last durable chunk, not ACKed.
+    const checkpoint = new CheckpointManager(scope?.dataDir ?? this.dataDir, this.logger, storage ?? this.getStorage());
     const runner = createL2Runner({
       pluginDataDir: scope?.dataDir ?? this.dataDir,
       cfg: scope?.cfg ?? this.cfg,
@@ -1218,45 +1238,52 @@ export class TdaiCore {
       instanceId: this.instanceId,
       llmRunner,
       storage: storage ?? this.getStorage(),
+      cursorStore: checkpointL2CursorStore(checkpoint),
     });
-    const runnerResult = await runner(sessionKey, cursor);
+    const runnerResult = await runner(sessionKey, cursor, {
+      // Mirror only after the durable write — best-effort, like any cache fill.
+      onCursorAdvanced: async (advanced) => {
+        try {
+          await hooks?.onCursorAdvanced?.(advanced);
+        } catch (err) {
+          this.logger?.warn?.(
+            `${TAG} [L2] cursor mirror failed (durable cursor already written): ` +
+            `${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      },
+    });
     const creditUsed: number = (llmRunner as any)?.accumulatedCredit ?? 0;
-    // L2 runner returns undefined when no new L1 records, or { skipped: true } on empty extraction
-    const skipped = (runnerResult === undefined && creditUsed === 0) || (runnerResult?.skipped === true);
-    if (!skipped) {
-      // Durable L2 cursor (2026-11-29 remediation): the service-mode worker only
-      // writes l2_last_extraction_time into the IN-MEMORY state backend, so a
-      // gateway restart silently reset it to "never ran" and the next L2 became
-      // a single un-batched full scan over every L1 record of the scope. Mirror
-      // the cursor into the scoped checkpoint so executeL2 can seed from it.
-      // Best-effort: failure here only downgrades the next restart to a full L2
-      // scan — it must not fail a run whose extraction already succeeded.
-      try {
-        const checkpoint = new CheckpointManager(scope?.dataDir ?? this.dataDir, this.logger, storage ?? this.getStorage());
-        await checkpoint.mergePipelineStates({ [sessionKey]: { l2_last_extraction_time: new Date().toISOString() } });
-      } catch (err) {
-        this.logger?.warn?.(
-          `${TAG} [L2] durable cursor write failed (next restart falls back to a full L2 scan): ` +
-          `${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
-    return { creditUsed, skipped };
+    // No eligible records → skipped. A held chunk is NOT "skipped": the worker
+    // used to read "skipped" as "no new data — arm nothing", which left a failed
+    // backlog with no retry timer at all.
+    const skipped = runnerResult === undefined || runnerResult.skipped === true;
+    return {
+      creditUsed,
+      skipped,
+      latestCursor: runnerResult?.latestCursor,
+      hasMore: runnerResult?.hasMore === true,
+      held: runnerResult?.held === true,
+      holdCount: runnerResult?.holdCount,
+      heldRetryDelayMs: runnerResult?.heldRetryDelayMs,
+      abandoned: runnerResult?.abandoned === true,
+      abandonReason: runnerResult?.abandonReason,
+      processed: runnerResult?.processed,
+    };
   }
 
   /**
-   * Durable L2 cursor seed (2026-11-29 remediation): read the scoped
-   * checkpoint's l2_last_extraction_time so a freshly restarted gateway does
-   * not treat "in-memory state empty" as "nothing was ever extracted" — that
-   * turned the first L2 after every restart into one oversized full-scan
-   * request. Returns undefined when nothing durable exists (legacy behavior).
+   * Durable L2 cursor seed: the scoped checkpoint's record cursor
+   * (`last_extraction_updated_time`, falling back to the legacy wall-clock
+   * `l2_last_extraction_time`) so a freshly restarted gateway does not treat
+   * "in-memory state empty" as "nothing was ever extracted" — that turned the
+   * first L2 after every restart into one oversized full-scan request.
+   * Returns undefined when nothing durable exists.
    */
   async getL2CursorSeed(sessionKey: string, scope?: RunScope, storage?: StorageAdapter): Promise<string | undefined> {
     try {
       const checkpoint = new CheckpointManager(scope?.dataDir ?? this.dataDir, this.logger, storage ?? this.getStorage());
-      const cp = await checkpoint.read();
-      const st = cp.pipeline_states?.[sessionKey];
-      return st?.l2_last_extraction_time || undefined;
+      return checkpoint.getL2Cursor(await checkpoint.read(), sessionKey);
     } catch (err) {
       this.logger?.warn?.(
         `${TAG} [L2] cursor seed read failed (treating as never-extracted): ${err instanceof Error ? err.message : String(err)}`,
