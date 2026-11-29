@@ -45,6 +45,12 @@ export interface ExtractionResult {
   error?: string;
   /** True if LLM ran but produced no file changes (scene_index unchanged). */
   emptyExtraction?: boolean;
+  /**
+   * True iff NOT a single scene file (nor the file set) differs from the
+   * pre-run snapshot — the model returned without writing (K1, 2026-11-29
+   * review). `emptyExtraction` is the special case "store was and stayed empty".
+   */
+  noFileChanges?: boolean;
 }
 
 export interface SceneExtractorOptions {
@@ -203,6 +209,8 @@ export class SceneExtractor {
     const preExtractIndex = new Map(index.map((e) => [e.filename, e.summary]));
     // Also snapshot scene content so we can detect content-only changes vs metadata-only changes
     const preExtractContent = new Map<string, string>();
+    // Raw snapshot (K1): the "did this run change any file at all?" baseline.
+    const preExtractRaw = new Map<string, string>();
     for (const e of index) {
       try {
         let raw: string | null;
@@ -214,6 +222,7 @@ export class SceneExtractor {
           raw = await fs.default.readFile(path.default.join(this.dataDir, "scene_blocks", e.filename), "utf-8");
         }
         if (!raw) continue;
+        preExtractRaw.set(e.filename, raw);
         const block = parseSceneBlock(raw, e.filename);
         preExtractContent.set(e.filename, block.content);
       } catch { /* non-fatal */ }
@@ -410,7 +419,30 @@ export class SceneExtractor {
     }
 
     const totalMs = Date.now() - extractStartMs;
-    this.logger?.info(`${TAG} extract() completed: ${memories.length} memories processed in ${totalMs}ms`);
+
+    // ── Did the run change any scene file? (K1, 2026-11-29 review) ──
+    // "The runner returned" is not "the scene files changed": a model that
+    // answers in plain text instead of calling tools returns normally, writes
+    // nothing, and used to be booked as a successful extraction — the L2 cursor
+    // then advanced past the input records for good (3/3 live fallbacks).
+    const filesChanged = await this.countSceneFileChanges(sceneBlocksDir, preExtractRaw);
+    const noFileChanges = filesChanged === 0;
+    // Legacy signal: store was and stayed empty.
+    const postIndex = await readSceneIndex(this.dataDir, this.storage);
+    const emptyExtraction = preExtractIndex.size === 0 && postIndex.length === 0;
+    if (emptyExtraction) {
+      this.logger?.warn(`${TAG} extract() empty extraction detected: LLM produced no file changes`);
+    } else if (noFileChanges) {
+      this.logger?.warn(
+        `${TAG} extract() produced NO file changes for ${memories.length} input memories ` +
+        `(existing scenes: ${preExtractIndex.size}) — the model returned without writing; ` +
+        `the run is reported as failed so the L2 cursor does not advance`,
+      );
+    }
+    this.logger?.info(
+      `${TAG} extract() completed: ${memories.length} memories processed in ${totalMs}ms` +
+      `${noFileChanges ? " (NO file changes)" : ""}`,
+    );
 
     // ── l2_extraction metric ──
     if (this.instanceId && this.logger) {
@@ -481,10 +513,13 @@ export class SceneExtractor {
         scenesCreated,
         scenesUpdated,
         scenesDeleted,
+        filesChanged,
         llmDurationMs,
         totalDurationMs: totalMs,
-        success: true,
-        error: null,
+        // A run that changed nothing did not extract anything (K1): success
+        // must track the output, not "the call returned".
+        success: !noFileChanges,
+        error: noFileChanges ? "no_file_changes" : null,
       });
 
       // ── 评测指标：L2 延迟 + 场景变化 ──
@@ -506,14 +541,43 @@ export class SceneExtractor {
       }
     }
 
-    // Detect empty extraction: pre and post scene_index both empty means LLM didn't write anything
-    const postIndex = await readSceneIndex(this.dataDir, this.storage);
-    const emptyExtraction = preExtractIndex.size === 0 && postIndex.length === 0;
-    if (emptyExtraction) {
-      this.logger?.warn(`${TAG} extract() empty extraction detected: LLM produced no file changes`);
-    }
+    return { memoriesProcessed: memories.length, success: true, emptyExtraction, noFileChanges };
+  }
 
-    return { memoriesProcessed: memories.length, success: true, emptyExtraction };
+  /**
+   * Count scene files whose raw content differs from the pre-run snapshot, plus
+   * snapshot files that no longer exist. A verification error counts as
+   * "changed" — never block the cursor on our own read failure.
+   */
+  private async countSceneFileChanges(sceneBlocksDir: string, preExtractRaw: Map<string, string>): Promise<number> {
+    try {
+      let allFiles: string[];
+      if (this.storage) {
+        allFiles = await this.storage.readdirNames(StoragePaths.sceneBlocksDir, ".md");
+      } else {
+        const fs = await import("node:fs/promises");
+        allFiles = (await fs.default.readdir(sceneBlocksDir)).filter((f: string) => f.endsWith(".md"));
+      }
+      const present = new Set(allFiles);
+      let changed = 0;
+      for (const file of allFiles) {
+        let raw: string | null;
+        if (this.storage) {
+          raw = await this.storage.readFile(`${StoragePaths.sceneBlocksDir}${file}`);
+        } else {
+          const fs = await import("node:fs/promises");
+          const path = await import("node:path");
+          raw = await fs.default.readFile(path.default.join(sceneBlocksDir, file), "utf-8");
+        }
+        if (preExtractRaw.get(file) !== (raw ?? "")) changed++;
+      }
+      for (const name of preExtractRaw.keys()) {
+        if (!present.has(name)) changed++;
+      }
+      return changed;
+    } catch {
+      return 1;
+    }
   }
 
   /**

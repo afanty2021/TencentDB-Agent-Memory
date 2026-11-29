@@ -49,6 +49,12 @@ export interface RunnerSessionState {
   last_l1_cursor: number;
   /** Last scene name from the most recent L1 extraction (for cross-batch continuity) */
   last_scene_name: string;
+  /**
+   * Consecutive L1 rounds held at the current cursor (extraction failed, cursor
+   * not advanced). Reset to 0 whenever the cursor advances. Bounds how long a
+   * failing batch can block a session's L1 — see l1-hold-policy.ts.
+   */
+  l1_hold_count: number;
 }
 
 /**
@@ -112,6 +118,7 @@ const DEFAULT_RUNNER_STATE: RunnerSessionState = {
   last_captured_timestamp: 0,
   last_l1_cursor: 0,
   last_scene_name: "",
+  l1_hold_count: 0,
 };
 
 const DEFAULT_PIPELINE_STATE: PipelineSessionState = {
@@ -702,6 +709,8 @@ export class CheckpointManager {
       if (lastSceneName !== undefined) {
         state.last_scene_name = lastSceneName;
       }
+      // The cursor moved (or the batch was abandoned past it): the hold streak ends.
+      state.l1_hold_count = 0;
       cp.total_memories_extracted += memoriesExtracted;
       cp.memories_since_last_persona += memoriesExtracted;
     });
@@ -717,6 +726,29 @@ export class CheckpointManager {
       `extracted=${memoriesExtracted}, cursor=${cursorRecordedAtMs ?? "(unchanged)"}, ` +
       `lastScene="${lastSceneName ?? "(unchanged)"}"`,
     );
+  }
+
+  /**
+   * Record a held L1 round: bump `l1_hold_count` for the session and credit
+   * what the round did store to the global L1 counters — WITHOUT touching the
+   * cursor. Counterpart of markL1ExtractionComplete for the failure path
+   * (which returns before that method runs).
+   *
+   * @returns the new hold count
+   */
+  async recordL1Hold(sessionKey: string, memoriesStored: number): Promise<number> {
+    const added = memoriesStored > 0 ? memoriesStored : 0;
+    const cp = await this.mutate((cp) => {
+      const state = this.getRunnerState(cp, sessionKey);
+      state.l1_hold_count = (state.l1_hold_count ?? 0) + 1;
+      cp.total_memories_extracted += added;
+      cp.memories_since_last_persona += added;
+    });
+    const holdCount = this.getRunnerState(cp, sessionKey).l1_hold_count ?? 0;
+    this.logger.info(
+      `[checkpoint] recordL1Hold session=${sessionKey}: hold=${holdCount}, stored=${added} (cursor unchanged)`,
+    );
+    return holdCount;
   }
 
   /**

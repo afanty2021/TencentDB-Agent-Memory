@@ -43,6 +43,37 @@ describe("extractL1Memories llm_error contract", () => {
       expect(result.success).toBe(false);
       expect(result.extractedCount).toBe(0);
       expect(result.storedCount).toBe(0);
+      // 2026-11-29 review F2④: the swallowed failure carries its classification
+      // so the caller's retry policy can tell an outage from a poison request.
+      expect(result.failure).toMatchObject({ kind: "unknown", retryable: true });
+    } finally {
+      fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["outage (429)", Object.assign(new Error("rate limited"), { statusCode: 429 }), "rate_limit", true],
+    ["poison (content filter)", Object.assign(new Error("sensitive content"), { statusCode: 400, data: { error: { code: "1301" } } }), "content_filter", false],
+    ["misconfigured key (401) holds, not poison", Object.assign(new Error("invalid api key"), { statusCode: 401 }), "auth", true],
+  ] as const)("classification of the swallowed failure: %s", async (_label, thrown, kind, retryable) => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "tdai-l1-class-"));
+    try {
+      const result = await extractL1Memories({
+        messages: [
+          {
+            id: "msg-1",
+            role: "user",
+            content: "hello, this is a plain teaching question long enough to pass the L1 quality gate",
+            timestamp: Date.now(),
+          },
+        ],
+        sessionKey: "sess-class",
+        baseDir,
+        config: {},
+        options: { llmRunner: { run: async () => { throw thrown; } } },
+      });
+      expect(result.success).toBe(false);
+      expect(result.failure).toMatchObject({ kind, retryable });
     } finally {
       fs.rmSync(baseDir, { recursive: true, force: true });
     }

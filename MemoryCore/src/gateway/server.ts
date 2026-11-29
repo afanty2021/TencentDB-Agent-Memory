@@ -867,6 +867,22 @@ export class TdaiGateway {
       );
     }
 
+    // ── LLM endpoint summary (S3, 2026-11-29 review): whether the fallback is
+    // in effect, and for which calls, used to be invisible until a failure.
+    {
+      const fb = this.config.llm.fallback;
+      if (fb) {
+        this.logger.info(
+          `LLM fallback configured: model=${fb.model}, key=${fb.apiKey ? "present" : "EMPTY"}, ` +
+            `timeoutMs=${fb.timeoutMs ?? this.config.llm.timeoutMs ?? 120_000}, ` +
+            `servesToolCalls=${fb.tools === true} (default false — L2/L3/skill tool loops stay on the primary), ` +
+            `freeCredit=${fb.freeCredit === true}`,
+        );
+      } else {
+        this.logger.info("LLM fallback: not configured (primary endpoint only)");
+      }
+    }
+
     // ── Initialize Opik tracer for offload server ──
     await initServerOpikTracer(this.logger);
 
@@ -1926,6 +1942,9 @@ export class TdaiGateway {
         ["model", this.config.llm.model],
         ["maxTokens", this.config.llm.maxTokens],
         ["timeoutMs", this.config.llm.timeoutMs],
+        // F3 (2026-11-29 review): the fallback travels with the LLM config —
+        // /seed used to drop it and ran on the primary only.
+        ["fallback", this.config.llm.fallback],
       ]),
     };
     if (body.config_override) {
@@ -3202,8 +3221,13 @@ export class TdaiGateway {
         // before we even started, bail out without doing any work.
         if (signal?.aborted) throw signal.reason ?? new Error("executeL1: aborted before start");
 
-        // Dedup: if triggered by timer but session already processed (count=0), skip
-        if (task.data?.triggeredBy === "timer_scanner" && gateway.stateBackend) {
+        // Dedup: if triggered by timer but session already processed (count=0), skip.
+        // A held-round retry (`…:L1_retry` timer) is exempt: cascadeSchedule zeroes
+        // conversation_count after EVERY L1 round, held ones included, so the
+        // count says nothing about whether L0 rows are still past the cursor
+        // (2026-11-29 review F2 — the idle-timer retry was dropped here 4/4).
+        const isHeldRetry = typeof task.data?.timerMember === "string" && task.data.timerMember.endsWith(":L1_retry");
+        if (task.data?.triggeredBy === "timer_scanner" && !isHeldRetry && gateway.stateBackend) {
           const state = await gateway.stateBackend.getSessionState(instanceId, task.sessionId, teamId, agentId);
           if (state && state.conversation_count === 0) {
             gateway.logger.debug?.(`[executor] L1 skipped: session ${task.sessionId} already processed (count=0)`);
@@ -3236,6 +3260,9 @@ export class TdaiGateway {
         );
 
         (task as any)._l2ProfileScopes = result.profileScopes;
+        // Read by cascadeSchedule: a held or abandoned round that stored nothing
+        // leaves nothing for L2 — the L2 timer must not advance on its account.
+        (task as any)._l1NothingStored = (result.held || result.abandoned) && result.storedCount === 0;
 
         // Report usage after L1: memory added + credit consumed
         // provider=proxy 模式下 credit 由 context_proxy 上报，此处仅报 memory delta。
@@ -3245,6 +3272,24 @@ export class TdaiGateway {
           if (storedCount > 0 || reportCredit > 0) {
             gateway.quotaManager.reportUsage(instanceId, storedCount, reportCredit, "L1").catch(() => {});
           }
+        }
+
+        // ── Held round (2026-11-29 review F2) ──
+        //
+        // The LLM failed and the cursor did NOT advance. Never drain on the
+        // backlog flags here: a full backlog with both endpoints down was a
+        // 200 ms hot loop (30 requests / 15 rounds in 3 s). Arm the dedicated
+        // L1_retry timer with backoff instead; it survives the count=0 dedup.
+        if (result.held) {
+          const delayMs = result.heldRetryDelayMs ?? 60_000;
+          gateway.logger.warn(
+            `[executor] L1 held: session ${task.sessionId} hold=${result.holdCount ?? 1} — ` +
+            `retry in ${Math.round(delayMs / 1000)}s, no backlog drain`,
+          );
+          if (gateway.statefulPipelineManager) {
+            await gateway.statefulPipelineManager.scheduleL1Retry(task.sessionId, instanceId, teamId, agentId, delayMs);
+          }
+          return;
         }
 
         // ── L0 backlog drain (mirrors standalone MemoryPipelineManager.runL1) ──

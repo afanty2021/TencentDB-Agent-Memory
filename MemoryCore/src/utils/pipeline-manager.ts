@@ -160,6 +160,14 @@ export interface L1RunnerResult {
   hasMore?: boolean;
   /** True iff the over-fetch returned exactly 2N rows — drain via direct enqueue. */
   hasFullBacklog?: boolean;
+  /**
+   * LLM failure held the cursor (2026-11-29 review F2). Both backlog flags are
+   * false on such a round; runL1 mirrors its throw path instead (bounded
+   * delayed retry, no state advance, no L2).
+   */
+  held?: boolean;
+  abandoned?: boolean;
+  abandonReason?: string;
 }
 
 /** L1 runner — batch-processes buffered messages for a session. */
@@ -713,6 +721,28 @@ export class MemoryPipelineManager {
         msg: buffer,
         bg_msg: [], // reserved for future use
       });
+
+      if (runnerResult && typeof runnerResult === "object" && runnerResult.held) {
+        // Held round (2026-11-29 review F2): the LLM failed and the cursor did
+        // not advance. The DB — not the in-memory buffer — is the source of
+        // truth, so there is nothing to restore; mirror the throw path below:
+        // bounded delayed retry, no state advance, no L2. The runner itself
+        // abandons the batch (cursor advance + ERROR) once its hold cap is hit.
+        const timers = this.getOrCreateTimers(sessionKey);
+        timers.l1RetryCount += 1;
+        if (timers.l1RetryCount <= this.L1_MAX_RETRIES) {
+          timers.l1Idle.schedule(this.L1_RETRY_DELAY_MS, () => this.onL1IdleTimeout(sessionKey));
+          this.logger?.debug?.(
+            `${TAG} [${sessionKey}] L1 held (cursor not advanced) — retry scheduled in ${this.L1_RETRY_DELAY_MS / 1000}s ` +
+            `(attempt ${timers.l1RetryCount}/${this.L1_MAX_RETRIES})`,
+          );
+        } else {
+          this.logger?.warn(
+            `${TAG} [${sessionKey}] L1 held ${timers.l1RetryCount}× — auto-retry stopped, resumes on the next conversation`,
+          );
+        }
+        return;
+      }
 
       this.logger?.debug?.(
         `${TAG} [${sessionKey}] L1 complete: processed ${buffer.length} messages`,

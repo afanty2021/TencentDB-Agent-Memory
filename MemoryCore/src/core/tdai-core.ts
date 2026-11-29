@@ -1105,6 +1105,9 @@ export class TdaiCore {
    * service-mode worker executor) can mirror standalone-mode pipeline-manager
    * behavior: full backlog → enqueue next L1 immediately; small tail → defer
    * via L1_idle timer. See pipeline-factory.ts createL1Runner for semantics.
+   *
+   * A held round (LLM failure, cursor not advanced) reports held:true with both
+   * backlog flags false; the executor arms an L1_retry timer instead of a drain.
    */
   async runL1WithStore(
     sessionKey: string,
@@ -1121,7 +1124,11 @@ export class TdaiCore {
      */
     checkpointLock?: import("../utils/checkpoint.js").CheckpointLockOptions,
     scope?: RunScope,
-  ): Promise<{ storedCount: number; creditUsed: number; hasMore: boolean; hasFullBacklog: boolean; profileScopes: string[] }> {
+  ): Promise<{
+    storedCount: number; creditUsed: number; hasMore: boolean; hasFullBacklog: boolean; profileScopes: string[];
+    /** LLM failure held the cursor (2026-11-29 review F2) — see pipeline-factory createL1Runner. */
+    held: boolean; heldRetryDelayMs?: number; holdCount?: number; abandoned: boolean; abandonReason?: string;
+  }> {
     const useStandaloneRunner = this.cfg.llm.enabled || this.hostAdapter.hostType !== "openclaw";
     const openclawConfig = (!useStandaloneRunner && this.hostAdapter.hostType === "openclaw")
       ? (this.hostAdapter as { getOpenClawConfig?(): unknown }).getOpenClawConfig?.()
@@ -1165,7 +1172,14 @@ export class TdaiCore {
     const hasMore = result?.hasMore ?? false;
     const hasFullBacklog = result?.hasFullBacklog ?? false;
     const profileScopes = result?.profileScopes ?? [];
-    return { storedCount, creditUsed, hasMore, hasFullBacklog, profileScopes };
+    return {
+      storedCount, creditUsed, hasMore, hasFullBacklog, profileScopes,
+      held: result?.held === true,
+      heldRetryDelayMs: result?.heldRetryDelayMs,
+      holdCount: result?.holdCount,
+      abandoned: result?.abandoned === true,
+      abandonReason: result?.abandonReason,
+    };
   }
 
   /**

@@ -90,6 +90,9 @@ export class PersonaGenerator {
 
     // 1. Read existing L3 document (strip navigation)
     let existingPersona: string | undefined;
+    // Raw pre-run content (K1): lets step 9 tell "the LLM rewrote the persona"
+    // from "the LLM returned and the file is byte-identical".
+    let preRunRaw: string | null = null;
     try {
       let raw: string | null;
       if (this.storage) {
@@ -99,6 +102,7 @@ export class PersonaGenerator {
         const path = await import("node:path");
         raw = await fs.default.readFile(path.default.join(this.dataDir, targetFile), "utf-8");
       }
+      preRunRaw = raw ?? null;
       if (raw) {
         existingPersona = stripSceneNavigation(raw).trim() || undefined;
       }
@@ -221,6 +225,7 @@ export class PersonaGenerator {
 
     // 9. Read LLM-written persona.md and apply post-processing
     let personaText: string;
+    let unchangedByLlm = false;
     try {
       let raw: string | null;
       if (this.storage) {
@@ -230,10 +235,32 @@ export class PersonaGenerator {
         raw = await fs.default.readFile(personaFilePath, "utf-8");
       }
       if (!raw) throw new Error(`${targetFile} not found`);
+      // K1 (2026-11-29 review): a model that answers in plain text instead of
+      // calling the write tool leaves the file byte-identical. That used to be
+      // booked as "persona written" and the changed scenes as incorporated.
+      unchangedByLlm = preRunRaw !== null && raw === preRunRaw;
       personaText = raw;
     } catch {
       // LLM failed to write persona.md — treat as failure
       this.logger?.error(`${TAG} LLM did not write ${targetFile} — file not found after runner completed`);
+      return false;
+    }
+
+    if (unchangedByLlm) {
+      this.logger?.warn(
+        `${TAG} LLM returned without changing ${targetFile} — ${changedScenes.length} changed scene(s) NOT incorporated; ` +
+        `generation treated as failed (persona checkpoint not advanced, scenes stay eligible)`,
+      );
+      if (this.instanceId && this.logger) {
+        report("l3_persona_generation", {
+          triggerReason: triggerReason ?? "unknown",
+          mode: existingPersona ? "incremental" : "initial",
+          changedSceneCount: changedScenes.length,
+          totalDurationMs: Date.now() - startMs,
+          success: false,
+          error: "no_file_changes",
+        });
+      }
       return false;
     }
 

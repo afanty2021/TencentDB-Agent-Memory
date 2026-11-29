@@ -66,6 +66,15 @@ export interface L1RunnerResult {
   hasMore?: boolean;
   /** True iff the over-fetch returned exactly 2N rows — drain via direct enqueue. */
   hasFullBacklog?: boolean;
+  /**
+   * LLM failure held the cursor (2026-11-29 review F2). Backlog flags are false
+   * on such a round; the worker arms an `L1_retry` timer instead of a drain.
+   */
+  held?: boolean;
+  heldRetryDelayMs?: number;
+  holdCount?: number;
+  abandoned?: boolean;
+  abandonReason?: string;
 }
 export type L1Runner = (params: { sessionKey: string; msg: CapturedMessage[]; bg_msg: CapturedMessage[] }) => Promise<L1RunnerResult | void>;
 export interface L2RunnerResult { latestCursor?: string; }
@@ -381,6 +390,43 @@ export class StatefulPipelineManager {
     });
     this.logger?.debug?.(
       `${TAG} [${effectiveId}/${sessionKey}] L1 drain task enqueued (full backlog)`,
+    );
+  }
+
+  /**
+   * Arm the dedicated `L1_retry` timer after a held L1 round (2026-11-29 review
+   * F2).
+   *
+   * Deliberately NOT the `L1_idle` member: cascadeSchedule zeroes
+   * conversation_count after every L1 round (held ones included), and
+   * executeL1 drops timer-triggered L1 tasks whose count is 0. A retry on the
+   * idle member would therefore be skipped — measured live-side, 4/4. The
+   * `L1_retry` suffix still classifies as an L1 task (prefix rule in
+   * timer-member.ts), and executeL1 exempts it from that dedup.
+   *
+   * setTimerIfEarlier: an already-pending, sooner retry wins.
+   */
+  async scheduleL1Retry(
+    sessionKey: string,
+    instanceId?: string,
+    teamId?: string,
+    agentId?: string,
+    delayMs = 60_000,
+  ): Promise<void> {
+    if (this.destroyed) return;
+    const effectiveId = instanceId ?? this.defaultInstanceId;
+    if (effectiveId === "__unset__") {
+      this.logger?.error?.(`${TAG} scheduleL1Retry called without explicit instanceId (session=${sessionKey})`);
+      return;
+    }
+    const safeDelayMs = Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 60_000;
+    await this.stateBackend.setTimerIfEarlier(
+      effectiveId,
+      buildPipelineTimerMember(sessionKey, "L1_retry", { teamId, agentId }),
+      Date.now() + safeDelayMs,
+    );
+    this.logger?.debug?.(
+      `${TAG} [${effectiveId}/${sessionKey}] L1 retry timer armed (fires in ${Math.round(safeDelayMs / 1000)}s)`,
     );
   }
 

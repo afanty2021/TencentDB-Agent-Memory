@@ -22,9 +22,12 @@ import { readConversationMessagesGroupedBySessionId } from "../core/conversation
 import type { ConversationMessage } from "../core/conversation/l0-recorder.js";
 import { CheckpointManager } from "./checkpoint.js";
 import type { PipelineSessionState } from "./checkpoint.js";
+import { L1_HOLD_POLICY, l1HoldRetryDelayMs } from "./l1-hold-policy.js";
+import type { LlmFailureInfo } from "../core/llm-failure.js";
 import { createStoreBundle } from "../core/store/factory.js";
 import type { IMemoryStore } from "../core/store/types.js";
 import { memoryPromptResolveKey, resolveMemoryPrompts } from "../core/memory-prompt/resolver.js";
+import { report } from "../core/report/reporter.js";
 import {
   buildGenerationLogIdentity,
   buildGenerationProvenance,
@@ -409,6 +412,18 @@ export function createL1Runner(opts: {
   /** True iff the over-fetch returned exactly L1_BATCH_QUERY rows (i.e. likely large backlog). */
   hasFullBacklog: boolean;
   profileScopes: string[];
+  /**
+   * True iff an LLM failure held the cursor (2026-11-29 review F2). A held
+   * round reports hasMore/hasFullBacklog as false — it must never trigger a
+   * backlog drain — and carries the delay after which to retry.
+   */
+  held?: boolean;
+  heldRetryDelayMs?: number;
+  /** Consecutive held rounds so far at this cursor (1-based). */
+  holdCount?: number;
+  /** True iff the batch was abandoned (cursor advanced past it) — see held(). */
+  abandoned?: boolean;
+  abandonReason?: "hold_cap_exceeded" | "non_retryable";
 }> {
   const { pluginDataDir, cfg, openclawConfig, vectorStore, embeddingService, logger, getInstanceId, llmRunner, storage, checkpointLock } = opts;
   const config = openclawConfig as Record<string, unknown> | undefined;
@@ -594,9 +609,25 @@ export function createL1Runner(opts: {
       // is monotonic and the next run reads L0 strictly past the cursor, so
       // advancing on a failed batch would skip it forever — observed live:
       // every rate-limit window silently dropped that batch's L1 profile
-      // (l1-empty reason=llm_error + cursor advanced). Hold the cursor instead;
-      // the batch is re-extracted on the next trigger (idempotent via dedup).
+      // (l1-empty reason=llm_error + cursor advanced). Hold the cursor instead.
+      //
+      // 2026-11-29 (review F2): a held round is not a silent "retry later".
+      //  - it returns held:true and never passes hasMore / hasFullBacklog
+      //    through (full backlog + both endpoints down was a 200 ms hot loop);
+      //  - the service-mode executor arms a dedicated L1_retry timer with
+      //    backoff, exempt from the "count=0 already processed" dedup;
+      //  - the hold count lives in the checkpoint (runner_states.l1_hold_count):
+      //    after L1_HOLD_POLICY.maxHolds consecutive held rounds — or at once on
+      //    a non-retryable failure — the batch is ABANDONED: cursor advanced,
+      //    ERROR log + l1_batch_abandoned metric, so it stays traceable.
+      // Re-extraction is NOT idempotent: dedup is an LLM judgement whose every
+      // failure branch defaults to store-all, so a group that succeeded in an
+      // earlier round of the same hold may be stored twice. And the guard only
+      // covers the llm_error path — each "legit empty" outcome (no_json,
+      // parse_fail, empty_scenes, all dropped) still advances the cursor.
       let anyGroupFailed = false;
+      const failedFailures: LlmFailureInfo[] = [];
+      let failedGroups = 0;
       const l1PromptTargets = groups.map((group) => ({
         teamId: group.teamId,
         agentId: group.agentId,
@@ -645,6 +676,8 @@ export function createL1Runner(opts: {
         totalStored += l1Result.storedCount;
         if (!l1Result.success) {
           anyGroupFailed = true;
+          failedGroups += 1;
+          if (l1Result.failure) failedFailures.push(l1Result.failure);
         }
         if (l1Result.storedCount > 0) {
           // L2/L3 output is team+agent scoped, but each L2 extraction input must
@@ -665,13 +698,54 @@ export function createL1Runner(opts: {
 
       if (anyGroupFailed) {
         // Hold the cursor on any failed group — see the anyGroupFailed comment
-        // above. L0 stays durable in the store; the batch is re-extracted
-        // (idempotent via dedup) on the next L1 trigger.
+        // above. L0 stays durable in the store.
+        const priorHolds = runnerState.l1_hold_count ?? 0;
+        const retryable = failedFailures.length === 0 || failedFailures.some((f) => f.retryable);
+        const kinds = Array.from(new Set(failedFailures.map((f) => f.kind))).join(",") || "unclassified";
+        const abandon: "hold_cap_exceeded" | "non_retryable" | null =
+          !retryable ? "non_retryable" : priorHolds >= L1_HOLD_POLICY.maxHolds ? "hold_cap_exceeded" : null;
+
+        if (abandon) {
+          // Explicit give-up: advance past the batch (also counts what this
+          // round stored and resets the hold streak). The L1 records for the
+          // failed groups are lost unless the cursor is rolled back by hand.
+          await checkpoint.markL1ExtractionComplete(sessionKey, totalStored, maxRecordedAtMs || undefined, lastSceneName);
+          logger.error(
+            `${TAG} [l1] L1 batch ABANDONED for session ${sessionKey} (${abandon}; failed=${failedGroups}/${groups.length} group(s), ` +
+            `kinds=${kinds}, held=${retryable ? priorHolds : 0}/${L1_HOLD_POLICY.maxHolds}): cursor advanced to ` +
+            `${maxRecordedAtMs || "(unchanged)"} — the L1 records of the failed group(s) are NOT extracted ` +
+            `(roll back runner_states.${sessionKey}.last_l1_cursor and re-trigger L1 to redo them)`,
+          );
+          if (getInstanceId?.()) {
+            report("l1_batch_abandoned", {
+              sessionKey,
+              reason: abandon,
+              failedGroups,
+              totalGroups: groups.length,
+              heldRounds: priorHolds,
+              storedBeforeAbandon: totalStored,
+              cursorMs: maxRecordedAtMs || null,
+              failureKinds: kinds,
+            });
+          }
+          return {
+            processedCount: totalMessages, storedCount: totalStored, hasMore, hasFullBacklog,
+            profileScopes: Array.from(profileScopes), abandoned: true, abandonReason: abandon,
+          };
+        }
+
+        const holdCount = await checkpoint.recordL1Hold(sessionKey, totalStored);
+        const retryDelayMs = l1HoldRetryDelayMs(holdCount);
         logger.warn(
-          `${TAG} [l1] L1 incomplete for session ${sessionKey} (llm_error in some group(s)): ` +
-          `checkpoint cursor NOT advanced — ${totalStored} stored so far, batch will be re-extracted on the next trigger`,
+          `${TAG} [l1] L1 incomplete for session ${sessionKey}: failed=${failedGroups}/${groups.length} group(s) ` +
+          `(kinds=${kinds}) cursor=${runnerState.last_l1_cursor || "(start)"} hold=${holdCount}/${L1_HOLD_POLICY.maxHolds}: ` +
+          `checkpoint cursor NOT advanced — ${totalStored} stored this round, retry in ${Math.round(retryDelayMs / 1000)}s`,
         );
-        return { processedCount: totalMessages, storedCount: totalStored, hasMore, hasFullBacklog, profileScopes: Array.from(profileScopes) };
+        return {
+          processedCount: totalMessages, storedCount: totalStored,
+          hasMore: false, hasFullBacklog: false,
+          profileScopes: Array.from(profileScopes), held: true, holdCount, heldRetryDelayMs: retryDelayMs,
+        };
       }
 
       // Use maxRecordedAtMs (write time) of the **processed** slice as cursor —
@@ -864,9 +938,18 @@ export function createL2Runner(opts: {
       }));
       const extractResult = await extractor.extract(memories);
       if (!(extractResult.success && extractResult.memoriesProcessed > 0)) continue;
-      if (extractResult.emptyExtraction) {
+      // K1 (2026-11-29 review): "the runner returned" is not "the scene files
+      // changed". A model that answers in plain text instead of calling tools
+      // used to be consumed as a successful extraction — the L2 cursor advanced
+      // and the input records were never looked at again. Treat "no file
+      // changed" exactly like the empty-store case: do not advance, the records
+      // stay eligible for the next L2 run.
+      if (extractResult.emptyExtraction || extractResult.noFileChanges) {
         anyEmptyExtraction = true;
-        logger.warn(`${TAG} [L2] Extraction produced no file changes (empty run), skipping checkpoint increment`);
+        logger.warn(
+          `${TAG} [L2] Extraction produced no file changes for ${extractResult.memoriesProcessed} record(s) ` +
+          `(emptyExtraction=${extractResult.emptyExtraction === true}) — L2 cursor NOT advanced, records stay eligible`,
+        );
         continue;
       }
 

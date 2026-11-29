@@ -1018,6 +1018,17 @@ export class PipelineWorker {
       const profileScopes = Array.isArray((task as any)._l2ProfileScopes)
         ? ((task as any)._l2ProfileScopes as string[]).filter(Boolean)
         : [];
+      // A held or abandoned round (LLM failed — 2026-11-29 review F2) that
+      // stored nothing leaves nothing for L2 to consume. Don't advance the L2
+      // timer on its account; the L1_retry timer / next trigger owns the
+      // follow-up. A round that did store something still reports its scopes
+      // below (held ones included).
+      if ((task as any)._l1NothingStored === true && profileScopes.length === 0) {
+        this.logger?.debug?.(
+          `${TAG} [${task.instanceId}/${task.sessionId}] L1 stored nothing (held/abandoned) → L2 timer not advanced`,
+        );
+        return;
+      }
       const l2Keys = profileScopes.length > 0 ? profileScopes : [task.sessionId];
       if (this.config.onL1Complete) {
         for (const l2Key of l2Keys) {

@@ -23,6 +23,8 @@ import type { IMemoryStore } from "../store/types.js";
 import type { EmbeddingService } from "../store/embedding.js";
 import { report } from "../report/reporter.js";
 import { metricProducer } from "../report/kafka-metric-producer.js";
+import { classifyLlmFailure } from "../llm-failure.js";
+import type { LlmFailureInfo } from "../llm-failure.js";
 import { reportL1LatencyMetrics } from "../report/metric-tracking-l1-latency.js";
 import type { LLMRunner, Logger, TraceContext } from "../types.js";
 import { buildTraceParams } from "../types.js";
@@ -74,6 +76,12 @@ export interface L1ExtractionResult {
   sceneNames: string[];
   /** Last scene name (for continuity in next extraction) */
   lastSceneName?: string;
+  /**
+   * Present iff success === false: classification of the LLM failure, so the
+   * caller's retry policy can tell a transient outage from a request that
+   * will be rejected every time (2026-11-29 review F2④).
+   */
+  failure?: LlmFailureInfo;
 }
 
 // ============================
@@ -221,7 +229,14 @@ export async function extractL1Memories(params: {
     // 5×30s retry keeps `buffered > 0`, which stalls executeSeed's
     // waitForL1Idle (bounded 300s) and dead-letters service-mode worker tasks —
     // a 5-minute /seed hang on every LLM outage window.
-    return { success: false, extractedCount: 0, storedCount: 0, records: [], sceneNames: [] };
+    return {
+      success: false,
+      extractedCount: 0,
+      storedCount: 0,
+      records: [],
+      sceneNames: [],
+      failure: classifyLlmFailure(err),
+    };
   }
 
   // Flatten all memories across scenes
