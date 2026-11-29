@@ -915,6 +915,11 @@ export function createL2Runner(opts: {
         instanceId,
         llmRunner,
         storage: groupStorage,
+        // 2026-11-29 补救实测：不传时 SceneExtractor 用自带的 300_000 缺省，把
+        // 配置的 llm.timeoutMs 整轮预算顶掉——128 条记录的工具轮 seq1 154s +
+        // seq2 在 ~300s 处被掐断，批次永远跑不完（每轮白跑、游标扣住）。
+        // 继承 memory.llm.timeoutMs（gateway 侧由顶层 llm 块 splice 进来）。
+        timeoutMs: cfg.llm.timeoutMs,
         // langfuse: 透传身份四元组，UI 上可按 user/session 列过滤
         traceContext: { teamId: ctx.teamId, userId: ctx.userId, agentId: ctx.agentId, sessionId: ctx.sessionId },
       });
