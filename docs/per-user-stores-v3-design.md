@@ -360,6 +360,7 @@ v1 协议的按人 core 路径及其 11 条单测原样保留。
 3. 导入 `--confirm`（`--owners` 同第 2 步；此时开关未开，新库尚无人读）。
 4. 改仓内 `MemoryCore/tdai-gateway.yaml`：`multiUser.enabled: true`、`ownerUserIds: [huangzhengbo]`、`userPromptMode: chat`；提交。同时核对 `observability` 块保持全关（§11 遥测面：开启后搜索的查询原文与命中内容会随 span 外发）。
 5. 重启网关：结束 8420 监听进程，由插件监督器重拉（配置是网关侧读的，Hermes 不必重启）。避开周日 19:00–20:00 周报窗与 05:00 / 08:00 的 cron。
+   **⚠ K2 警告（2026-11-29 评审补记，本步现按此执行）**：上句「由插件监督器重拉」有一个前提——Hermes 主进程自身的 `os.environ` 与 `~/.hermes/.env` 对齐。Hermes 启动时装进 `os.environ` 的键不随 `.env` 的事后删除而消失（`env_loader.py:42-43`），监督器用 `os.environ.copy()` 拉起网关（`supervisor.py:196-283`），而网关侧 env 优先于 yaml（`gateway/config.ts`）——若 Hermes 本体是在 `.env` 里还有 `TDAI_LLM_BASE_URL` / `TDAI_LLM_MODEL` 覆盖行时启动的（11-28 15:17 才删，Hermes pid 11-28 00:02 起），监督器重拉会把主端点悄悄改回旧覆盖值（glm-4.7），yaml 唯一口径失效。在 Hermes 本体完成一次重启（os.environ 对齐）之前，重拉一律走手动配方：scrub 这两个变量 + 叠 `~/.hermes/.env` + `start_new_session`；重拉后用只看变量名不回显值的探针复核（如 `ps eww <pid>` 里两个名字的计数）。
 6. 补跑一次导入（`--owners` 同第 2 步；幂等），收掉第 3 步到第 5 步之间的增量。此时开关已开、网关在写用户库，而每次 confirm 都会对每个用户库重建一次全文索引：自检的索引行数对账若恰好撞上同一用户库的并发写入，可能因多出一条重复索引行而报不通过——重跑一次即重建并通过（此为代码分析所得，未实测）。
 7. 验收：网关日志出现 `Multi-user routing ENABLED … layout=<baseDir>/users/<uid>/`；以教师 A 身份读能检索到 9 月与 10 月的行、画像为空；以 default 身份写被 400；下一场 cron 的 agent.log 出现 `sync failed: HTTP Error 400` 且任务照常完成。
 

@@ -8,10 +8,15 @@
 #   - 共享 DB:     {baseDir}/vectors.db
 #
 # 启动：
-#   export TDAI_LLM_API_KEY="sk-..."           # 必填
-#   export TDAI_LLM_BASE_URL="https://..."     # 可选（覆盖 yaml）
-#   export TDAI_LLM_MODEL="gpt-4o-mini"        # 可选
+#   export TDAI_LLM_API_KEY="sk-..."                      # 必填（密钥只走 env，不进仓）
+#   export TDAI_LLM_FALLBACK_API_KEY="..."                # 配了 llm.fallback 时必填
 #   node --import tsx src/gateway/server.ts
+#
+# 端点口径（2026-11-28 校正）：baseUrl / model 以本 yaml 为唯一口径。env 覆盖
+# （TDAI_LLM_BASE_URL / TDAI_LLM_MODEL，回落对应 TDAI_LLM_FALLBACK_BASE_URL /
+# TDAI_LLM_FALLBACK_MODEL / _API_KEY / _TIMEOUT_MS）在代码里仍优先于 yaml，但
+# **不要用**：env 会随 Hermes 进程环境悄悄生效或残留，排障时对不上账。
+# llm.fallback.tools / llm.fallback.freeCredit 只有 yaml 形式，没有 env。
 #
 # 自检：
 #   curl -s http://127.0.0.1:8420/health | jq
@@ -43,15 +48,27 @@ llm:
   model: "glm-5.3-flash"
   maxTokens: 32000
   timeoutMs: 300000
-  # ── 备用端点（2026-11-28：主端点失败[限速/5xx/网络/超时]时对同一请求回落一次；
-  #    仿 Hermes fallback_providers 机制）──
-  # 触发条件=主端点调用抛错且非 caller 取消；双端点全挂时抛主端点错误。
+  # ── 备用端点（2026-11-28：主端点调用抛错时对同一请求回落一次；仿 Hermes
+  #    fallback_providers 机制）──
+  # 触发条件=主端点调用抛错且非 caller 取消（任何抛错都会触发，不限限速/5xx）；
+  # 双端点全挂时抛主端点错误（错误对象上附带回落的失败分类）。
+  # 只服务**不带工具**的调用（L1 抽取、L1 冲突检测）：
+  #   tools: false（缺省即 false）——L2 场景抽取 / L3 画像 / skill 审阅这类
+  #   工具轮不回落。原因见 2026-11-29 评审 K1：回落后整轮从头重放，且回落模型
+  #   在真实大提示下 3/3 只用纯文本作答、零工具调用，调用方却按成功处理、照常
+  #   推进游标。工具轮失败时主端点错误直接上抛，调用方走「失败但不丢资格」。
+  # timeoutMs：回落请求自己的超时（缺省继承主端点）。L1 每阶段主端点 180s +
+  #   回落 180s 是现状上限；调低可缩短最坏耗时，超时则扣住游标按退避重试。
+  # freeCredit: true——自建本地端点，用量不计 credit。
   # 回滚 = 删除本块并重启网关（无 fallback 配置 = 特性惰性，代码可留）。
   # 密钥经 env 注入（TDAI_LLM_FALLBACK_API_KEY，落 ~/.hermes/.env），不进仓。
   fallback:
     baseUrl: "http://127.0.0.1:8001/v1"
     apiKey: "${TDAI_LLM_FALLBACK_API_KEY}"
     model: "Qwen3.6-35B-A3B-4bit"
+    timeoutMs: 180000
+    tools: false
+    freeCredit: true
 
 # ── Memory 引擎配置 ──
 memory:
@@ -123,7 +140,7 @@ skill:
   extraction:
     enabled: true                 # 需要顶层 llm 配置有效（baseUrl + apiKey）
     maxIterations: 16             # Review Agent tool-calling 最大迭代轮数
-    # model: "deepseek-v3.2"      # 【复用】不填则复用顶层 llm.model
+    # model: "<model-name>"       # 【复用】不填则复用顶层 llm.model
     # toolCallThreshold: 10       # 预留字段，暂无消费者
     # 说明：headChars / tailChars 在 service 模式的 per-instance extractor 路径不透传，
     #      因此不在 yaml 暴露；如需调整请改 skill-extractor.ts 默认或补 server.ts 透传。
