@@ -34,10 +34,13 @@ data:
 # ── LLM (必填) ──
 # provider 默认 "openai" 即直连；若要走 context_proxy（统一鉴权/账务/观测），
 # 见 tdai-gateway.proxy.yaml 或 docs/llm-via-proxy.md
+# 主端点口径（2026-11-28 校正）：此前 env TDAI_LLM_BASE_URL/TDAI_LLM_MODEL 覆盖为
+# zai coding glm-4.7，本块旧值 LKEAP/deepseek-v3.2 从未实际生效，已删除并在
+# ~/.hermes/.env 注销冗余覆盖——本 yaml 为唯一口径（密钥仍走 env，不进仓）。
 llm:
-  baseUrl: "https://api.lkeap.cloud.tencent.com/v1"
+  baseUrl: "https://open.bigmodel.cn/api/coding/paas/v4"
   apiKey: "${TDAI_LLM_API_KEY}"
-  model: "deepseek-v3.2"
+  model: "glm-5.3-flash"
   maxTokens: 32000
   timeoutMs: 300000
   # ── 备用端点（2026-11-28：主端点失败[限速/5xx/网络/超时]时对同一请求回落一次；
