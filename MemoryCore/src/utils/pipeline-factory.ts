@@ -589,6 +589,14 @@ export function createL1Runner(opts: {
       let totalStored = 0;
       let lastSceneName: string | undefined;
       const profileScopes = new Set<string>();
+      // 2026-11-28: a swallowed LLM failure (extractL1Memories returns
+      // success:false) must NOT advance the L1 cursor. markL1ExtractionComplete
+      // is monotonic and the next run reads L0 strictly past the cursor, so
+      // advancing on a failed batch would skip it forever — observed live:
+      // every rate-limit window silently dropped that batch's L1 profile
+      // (l1-empty reason=llm_error + cursor advanced). Hold the cursor instead;
+      // the batch is re-extracted on the next trigger (idempotent via dedup).
+      let anyGroupFailed = false;
       const l1PromptTargets = groups.map((group) => ({
         teamId: group.teamId,
         agentId: group.agentId,
@@ -635,6 +643,9 @@ export function createL1Runner(opts: {
 
         totalExtracted += l1Result.extractedCount;
         totalStored += l1Result.storedCount;
+        if (!l1Result.success) {
+          anyGroupFailed = true;
+        }
         if (l1Result.storedCount > 0) {
           // L2/L3 output is team+agent scoped, but each L2 extraction input must
           // stay bounded to the source session that just produced L1. Encode the
@@ -650,6 +661,17 @@ export function createL1Runner(opts: {
         if (l1Result.lastSceneName) {
           lastSceneName = l1Result.lastSceneName;
         }
+      }
+
+      if (anyGroupFailed) {
+        // Hold the cursor on any failed group — see the anyGroupFailed comment
+        // above. L0 stays durable in the store; the batch is re-extracted
+        // (idempotent via dedup) on the next L1 trigger.
+        logger.warn(
+          `${TAG} [l1] L1 incomplete for session ${sessionKey} (llm_error in some group(s)): ` +
+          `checkpoint cursor NOT advanced — ${totalStored} stored so far, batch will be re-extracted on the next trigger`,
+        );
+        return { processedCount: totalMessages, storedCount: totalStored, hasMore, hasFullBacklog, profileScopes: Array.from(profileScopes) };
       }
 
       // Use maxRecordedAtMs (write time) of the **processed** slice as cursor —

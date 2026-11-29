@@ -213,6 +213,14 @@ export async function extractL1Memories(params: {
     logger?.warn?.(
       `${TAG} l1-empty reason=llm_error sessionKey=${sessionKey} msg=${err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200)}`,
     );
+    // 2026-11-28 (deliberate swallow, contract pinned by test): the LLM error
+    // surfaces as `success: false`, NOT a throw. Callers own the retry policy —
+    // and the L1 runner (pipeline-factory) holds the checkpoint cursor on
+    // success:false so the batch is re-extracted on the next trigger. Throwing
+    // from here was tried and rejected: pipeline-manager's buffer-restore +
+    // 5×30s retry keeps `buffered > 0`, which stalls executeSeed's
+    // waitForL1Idle (bounded 300s) and dead-letters service-mode worker tasks —
+    // a 5-minute /seed hang on every LLM outage window.
     return { success: false, extractedCount: 0, storedCount: 0, records: [], sceneNames: [] };
   }
 
