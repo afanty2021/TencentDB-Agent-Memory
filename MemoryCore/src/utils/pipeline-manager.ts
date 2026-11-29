@@ -728,6 +728,12 @@ export class MemoryPipelineManager {
         // truth, so there is nothing to restore; mirror the throw path below:
         // bounded delayed retry, no state advance, no L2. The runner itself
         // abandons the batch (cursor advance + ERROR) once its hold cap is hit.
+        // Zero the conversation count the way the 2026-11-28 guard did: it
+        // gates only the NEXT count-based trigger (the retry reads L0 past the
+        // cursor, not this counter), and waitForL1Idle (/seed) requires it to
+        // be 0 or it burns its whole 300s budget on every held round.
+        state.conversation_count = 0;
+        await this.persistStates();
         const timers = this.getOrCreateTimers(sessionKey);
         timers.l1RetryCount += 1;
         if (timers.l1RetryCount <= this.L1_MAX_RETRIES) {

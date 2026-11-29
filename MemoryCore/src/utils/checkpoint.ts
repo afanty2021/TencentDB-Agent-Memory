@@ -660,8 +660,12 @@ export class CheckpointManager {
    *
    * This writes ONLY to `pipeline_states`, never touching `runner_states`.
    * This is the core guarantee that eliminates the split-brain overwrite bug.
+   *
+   * Values may be partial: on load (and in `mutate`) every entry is spread over
+   * the previous value, and `read()` re-applies DEFAULT_PIPELINE_STATE, so a
+   * one-field patch (e.g. the durable L2 cursor) never loses sibling fields.
    */
-  async mergePipelineStates(states: Record<string, PipelineSessionState>): Promise<void> {
+  async mergePipelineStates(states: Record<string, Partial<PipelineSessionState>>): Promise<void> {
     await this.mutate((cp) => {
       if (!cp.pipeline_states) cp.pipeline_states = {};
       for (const [key, pState] of Object.entries(states)) {

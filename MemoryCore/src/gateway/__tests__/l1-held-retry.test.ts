@@ -22,6 +22,7 @@ import type { TdaiCore } from "../../core/tdai-core.js";
 import { VectorStore } from "../../core/store/sqlite/memory-store.js";
 import { createStateBackend } from "../../core/state/index.js";
 import { parsePipelineTimerMember } from "../../core/state/timer-member.js";
+import type { TimerEntry } from "../../core/state/types.js";
 import { createStatefulPipelineManager } from "../../utils/pipeline-factory.js";
 import { PipelineWorker } from "../../services/pipeline-worker.js";
 import { TracedTaskExecutor } from "../../core/report/traced-task-executor.js";
@@ -114,7 +115,7 @@ async function seedL0(store: VectorStore, sessionKey: string, count: number) {
       messageText: `synthetic teaching question number ${i} about fractions and equations`,
       recordedAt: new Date(ts).toISOString(),
       timestamp: ts,
-    });
+    }, undefined);
   }
 }
 
@@ -181,7 +182,7 @@ async function makeHarness(mockPort: number): Promise<Harness> {
 
   const timerFired: string[] = [];
   // Same shape server.ts gives a fired pipeline timer (triggeredBy=timer_scanner + timerMember).
-  const onTimerExpired = (entry: { instanceId: string; member: string; fireAtMs: number }) => {
+  const onTimerExpired = (entry: TimerEntry) => {
         timerFired.push(entry.member);
         const parsed = parsePipelineTimerMember(entry.member);
         const now = Date.now();
@@ -189,7 +190,7 @@ async function makeHarness(mockPort: number): Promise<Harness> {
           .enqueueTask({
             id: `${parsed.taskType}-${parsed.sessionId}-${now}`,
             type: parsed.taskType,
-            instanceId: entry.instanceId,
+            instanceId: entry.instanceId ?? "default",
             sessionId: parsed.sessionId,
             teamId: parsed.teamId,
             agentId: parsed.agentId,
@@ -358,7 +359,7 @@ describe("service mode: held L1 round (live gateway path, mock LLM)", () => {
       // each needs maxHolds held rounds + the abandoning one.
       await waitFor(async () => (await h.cursor("s1"))?.cursor === BASE_MS + 19_000, 20_000, "two batches abandoned");
     } catch (err) {
-      err.message += `\n[diag] ${await diag()}`;
+      (err as Error).message += `\n[diag] ${await diag()}`;
       throw err;
     }
     expect(h.logs.error.filter((l) => l.includes("L1 batch ABANDONED for session s1") && l.includes("hold_cap_exceeded")).length).toBe(2);

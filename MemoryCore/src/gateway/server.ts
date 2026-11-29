@@ -3337,6 +3337,17 @@ export class TdaiGateway {
             cursor = state.l2_last_extraction_time;
           }
         }
+        if (!cursor) {
+          // Fresh restart: the in-memory state backend lost l2_last_extraction_time.
+          // Seed from the durable scoped checkpoint (written by runL2WithStore) so
+          // the first L2 is the usual incremental run, not a single un-batched
+          // full scan over every L1 record of the scope (2026-11-29 remediation).
+          const seedStorage = await resolveStorage(task);
+          cursor = await core.getL2CursorSeed(task.sessionId, resolveRunScope(instanceId), seedStorage ?? undefined);
+          if (cursor) {
+            gateway.logger.info(`[executor] L2 cursor seeded from checkpoint (session=${task.sessionId})`);
+          }
+        }
 
         if (signal?.aborted) throw signal.reason ?? new Error("executeL2: aborted before LLM");
 

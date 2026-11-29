@@ -1223,7 +1223,46 @@ export class TdaiCore {
     const creditUsed: number = (llmRunner as any)?.accumulatedCredit ?? 0;
     // L2 runner returns undefined when no new L1 records, or { skipped: true } on empty extraction
     const skipped = (runnerResult === undefined && creditUsed === 0) || (runnerResult?.skipped === true);
+    if (!skipped) {
+      // Durable L2 cursor (2026-11-29 remediation): the service-mode worker only
+      // writes l2_last_extraction_time into the IN-MEMORY state backend, so a
+      // gateway restart silently reset it to "never ran" and the next L2 became
+      // a single un-batched full scan over every L1 record of the scope. Mirror
+      // the cursor into the scoped checkpoint so executeL2 can seed from it.
+      // Best-effort: failure here only downgrades the next restart to a full L2
+      // scan — it must not fail a run whose extraction already succeeded.
+      try {
+        const checkpoint = new CheckpointManager(scope?.dataDir ?? this.dataDir, this.logger, storage ?? this.getStorage());
+        await checkpoint.mergePipelineStates({ [sessionKey]: { l2_last_extraction_time: new Date().toISOString() } });
+      } catch (err) {
+        this.logger?.warn?.(
+          `${TAG} [L2] durable cursor write failed (next restart falls back to a full L2 scan): ` +
+          `${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
     return { creditUsed, skipped };
+  }
+
+  /**
+   * Durable L2 cursor seed (2026-11-29 remediation): read the scoped
+   * checkpoint's l2_last_extraction_time so a freshly restarted gateway does
+   * not treat "in-memory state empty" as "nothing was ever extracted" — that
+   * turned the first L2 after every restart into one oversized full-scan
+   * request. Returns undefined when nothing durable exists (legacy behavior).
+   */
+  async getL2CursorSeed(sessionKey: string, scope?: RunScope, storage?: StorageAdapter): Promise<string | undefined> {
+    try {
+      const checkpoint = new CheckpointManager(scope?.dataDir ?? this.dataDir, this.logger, storage ?? this.getStorage());
+      const cp = await checkpoint.read();
+      const st = cp.pipeline_states?.[sessionKey];
+      return st?.l2_last_extraction_time || undefined;
+    } catch (err) {
+      this.logger?.warn?.(
+        `${TAG} [L2] cursor seed read failed (treating as never-extracted): ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return undefined;
+    }
   }
 
   /**
