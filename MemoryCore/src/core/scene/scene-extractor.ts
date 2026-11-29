@@ -14,6 +14,11 @@
  *   3. Run via CleanContextRunner (tools enabled, sandboxed to scene_blocks/)
  *   4. Cleanup: remove soft-deletes, sync index, update navigation
  *   5. Parse LLM text output for out-of-band persona update signals
+ *   6. Snapshot the result → K1 "did any file change" + metrics
+ *   6c. Scene size governance: condense oversized bodies (text-only LLM)
+ *
+ * Order matters: 6c rewrites file bodies and must run after the snapshot, or a
+ * condensation would pass as extraction output and advance the L2 cursor.
  */
 
 import { CleanContextRunner } from "../../utils/clean-context-runner.js";
@@ -22,6 +27,12 @@ import { BackupManager } from "../../utils/backup.js";
 import { readSceneIndex, syncSceneIndex } from "../scene/scene-index.js";
 import type { SceneIndexEntry } from "../scene/scene-index.js";
 import { parseSceneBlock } from "../scene/scene-format.js";
+import {
+  condenseSceneFile,
+  selectOversizedScenes,
+  SCENE_CONDENSE_MAX_FILES_PER_RUN,
+  SCENE_CONDENSE_TIMEOUT_MS,
+} from "./scene-condense.js";
 import { generateSceneNavigation, stripSceneNavigation } from "../scene/scene-navigation.js";
 import { normalizeSceneFilenames } from "./filename-normalizer.js";
 import type { MemoryPromptMode } from "../../config.js";
@@ -58,6 +69,12 @@ export interface ExtractionResult {
    * review). `emptyExtraction` is the special case "store was and stayed empty".
    */
   noFileChanges?: boolean;
+  /**
+   * Scene files whose oversized body was condensed by Phase 5c (0 when
+   * `sceneMaxChars` is off). Condensation is system maintenance, not
+   * extraction output — it does not affect `noFileChanges`.
+   */
+  scenesCondensed?: number;
 }
 
 export interface SceneExtractorOptions {
@@ -84,6 +101,14 @@ export interface SceneExtractorOptions {
   storage?: StorageAdapter;
   /** langfuse 上报身份四元组（team/user/agent/session）。传下来会填充 trace 顶级字段。 */
   traceContext?: TraceContext;
+  /**
+   * Scene size governance (2026-11-29 L2 chunking): bodies over this many
+   * characters (META excluded) are condensed after a successful extraction,
+   * at most 3 per run, largest first. Omitted / <= 0 turns it off.
+   */
+  sceneMaxChars?: number;
+  /** Target body size of a condensation (default 2500). */
+  sceneCondenseTargetChars?: number;
 }
 
 /**
@@ -121,6 +146,8 @@ export class SceneExtractor {
   private instanceId: string | undefined;
   private storage: StorageAdapter | undefined;
   private traceContext: TraceContext | undefined;
+  private sceneMaxChars: number;
+  private sceneCondenseTargetChars: number;
 
   constructor(opts: SceneExtractorOptions) {
     this.dataDir = opts.dataDir;
@@ -133,6 +160,8 @@ export class SceneExtractor {
     this.instanceId = opts.instanceId;
     this.storage = opts.storage;
     this.traceContext = opts.traceContext;
+    this.sceneMaxChars = opts.sceneMaxChars ?? 0;
+    this.sceneCondenseTargetChars = opts.sceneCondenseTargetChars ?? 2500;
 
     // Use injected LLMRunner if available, otherwise fall back to CleanContextRunner
     this.runner = opts.llmRunner ?? new CleanContextRunner({
@@ -256,6 +285,7 @@ export class SceneExtractor {
       sceneCountWarning,
       existingSceneFiles,
       maxScenes: this.maxScenes,
+      sceneMaxChars: this.sceneMaxChars,
       promptMode: this.promptMode,
     });
     const systemPrompt = composeMemorySystemPrompt(baseSystemPrompt, this.memoryPrompt);
@@ -427,12 +457,27 @@ export class SceneExtractor {
 
     const totalMs = Date.now() - extractStartMs;
 
+    // ── Post-LLM snapshot (2026-11-29 L2 chunking) ──
+    // What the LLM plus the cleanup / normalization above left behind. Every
+    // "did this extraction change anything" decision below reads this snapshot,
+    // not the directory: Phase 5c condenses oversized bodies afterwards and a
+    // condensation is system maintenance, never extraction output. Null = the
+    // directory could not be read.
+    let postExtractRaw: Map<string, string> | null = null;
+    try {
+      postExtractRaw = await this.snapshotSceneFiles(sceneBlocksDir);
+    } catch {
+      postExtractRaw = null;
+    }
+
     // ── Did the run change any scene file? (K1, 2026-11-29 review) ──
     // "The runner returned" is not "the scene files changed": a model that
     // answers in plain text instead of calling tools returns normally, writes
     // nothing, and used to be booked as a successful extraction — the L2 cursor
     // then advanced past the input records for good (3/3 live fallbacks).
-    const filesChanged = await this.countSceneFileChanges(sceneBlocksDir, preExtractRaw);
+    // A verification error counts as "changed" — never block the cursor on our
+    // own read failure.
+    const filesChanged = postExtractRaw ? countChangedSceneFiles(preExtractRaw, postExtractRaw) : 1;
     const noFileChanges = filesChanged === 0;
     // Legacy signal: store was and stayed empty.
     const postIndex = await readSceneIndex(this.dataDir, this.storage);
@@ -464,17 +509,14 @@ export class SceneExtractor {
         for (const e of finalIndex) {
           postFilenames.add(e.filename);
           const oldSummary = preExtractIndex.get(e.filename);
-          // Read scene block content from disk
+          // Post-LLM content — from the snapshot, so Phase 5c's condensation
+          // cannot pass for the model's edit. A direct read only when the
+          // snapshot itself failed.
           let content = "";
           try {
-            let raw: string | null;
-            if (this.storage) {
-              raw = await this.storage.readFile(`${StoragePaths.sceneBlocksDir}${e.filename}`);
-            } else {
-              const fs = await import("node:fs/promises");
-              const path = await import("node:path");
-              raw = await fs.default.readFile(path.default.join(this.dataDir, "scene_blocks", e.filename), "utf-8");
-            }
+            const raw = postExtractRaw
+              ? postExtractRaw.get(e.filename)
+              : await this.readSceneFile(sceneBlocksDir, e.filename);
             if (raw) {
               const block = parseSceneBlock(raw, e.filename);
               content = block.content;
@@ -548,43 +590,116 @@ export class SceneExtractor {
       }
     }
 
-    return { memoriesProcessed: memories.length, success: true, emptyExtraction, noFileChanges };
+    // ── Phase 5c: Scene size governance (2026-11-29 L2 chunking) ──
+    // Bodies over persona.sceneMaxChars get one text-only condensation each,
+    // largest first, at most SCENE_CONDENSE_MAX_FILES_PER_RUN. Best-effort on
+    // purpose: a failed or rejected condensation keeps the original and only
+    // logs — it must never fail an extraction that already succeeded. META is
+    // preserved, so the scene index and the navigation need no re-sync.
+    const scenesCondensed = await this.condenseOversizedScenes(sceneBlocksDir, postExtractRaw);
+
+    return { memoriesProcessed: memories.length, success: true, emptyExtraction, noFileChanges, scenesCondensed };
   }
 
   /**
-   * Count scene files whose raw content differs from the pre-run snapshot, plus
-   * snapshot files that no longer exist. A verification error counts as
-   * "changed" — never block the cursor on our own read failure.
+   * Phase 5c: condense the oversized scene files found in the post-LLM
+   * snapshot. Returns how many were rewritten.
    */
-  private async countSceneFileChanges(sceneBlocksDir: string, preExtractRaw: Map<string, string>): Promise<number> {
-    try {
-      let allFiles: string[];
-      if (this.storage) {
-        allFiles = await this.storage.readdirNames(StoragePaths.sceneBlocksDir, ".md");
-      } else {
-        const fs = await import("node:fs/promises");
-        allFiles = (await fs.default.readdir(sceneBlocksDir)).filter((f: string) => f.endsWith(".md"));
-      }
-      const present = new Set(allFiles);
-      let changed = 0;
-      for (const file of allFiles) {
-        let raw: string | null;
-        if (this.storage) {
-          raw = await this.storage.readFile(`${StoragePaths.sceneBlocksDir}${file}`);
-        } else {
-          const fs = await import("node:fs/promises");
-          const path = await import("node:path");
-          raw = await fs.default.readFile(path.default.join(sceneBlocksDir, file), "utf-8");
+  private async condenseOversizedScenes(sceneBlocksDir: string, postExtractRaw: Map<string, string> | null): Promise<number> {
+    if (!(this.sceneMaxChars > 0) || !postExtractRaw) return 0;
+    const oversized = selectOversizedScenes(
+      [...postExtractRaw].map(([filename, raw]) => ({ filename, raw })),
+      this.sceneMaxChars,
+      SCENE_CONDENSE_MAX_FILES_PER_RUN,
+    );
+    if (oversized.length === 0) return 0;
+
+    this.logger?.info(
+      `${TAG} extract() scene size governance: ${oversized.length} scene file(s) over ${this.sceneMaxChars} chars — condensing (largest first)`,
+    );
+    const traceParams = buildTraceParams("memory.scene-condense", this.traceContext);
+    let condensed = 0;
+    for (const [i, file] of oversized.entries()) {
+      const startMs = Date.now();
+      const outcome = await condenseSceneFile(file, {
+        maxChars: this.sceneMaxChars,
+        targetChars: this.sceneCondenseTargetChars,
+        llm: (params) => this.runner.run(params),
+        timeoutMs: SCENE_CONDENSE_TIMEOUT_MS,
+        traceParams,
+        logger: this.logger,
+      });
+      const durationMs = Date.now() - startMs;
+      let written = false;
+      if (outcome.action === "condensed") {
+        try {
+          await this.writeSceneFile(sceneBlocksDir, file.filename, outcome.content);
+          written = true;
+          condensed += 1;
+        } catch (writeErr) {
+          this.logger?.warn(
+            `${TAG} extract() condensed scene file ${i + 1}/${oversized.length} could not be written ` +
+              `(${writeErr instanceof Error ? writeErr.message : String(writeErr)}); original kept`,
+          );
         }
-        if (preExtractRaw.get(file) !== (raw ?? "")) changed++;
       }
-      for (const name of preExtractRaw.keys()) {
-        if (!present.has(name)) changed++;
+      // Structural report only — no filename, no content.
+      if (written) {
+        this.logger?.info(
+          `${TAG} extract() condensed scene file ${i + 1}/${oversized.length}: ${outcome.beforeChars} → ${outcome.afterChars} chars (${durationMs}ms)`,
+        );
       }
-      return changed;
-    } catch {
-      return 1;
+      if (this.instanceId) {
+        report("l2_scene_condense", {
+          index: i + 1,
+          total: oversized.length,
+          outcome: written ? "condensed" : outcome.action === "condensed" ? "write_failed" : outcome.action,
+          reason: outcome.action === "condensed" ? null : outcome.reason,
+          beforeChars: outcome.beforeChars,
+          afterChars: written ? outcome.afterChars : outcome.beforeChars,
+          durationMs,
+        });
+      }
     }
+    return condensed;
+  }
+
+  /**
+   * Raw content of every scene file in the directory. Throws when the
+   * directory or a file cannot be read — callers treat that as "cannot verify".
+   */
+  private async snapshotSceneFiles(sceneBlocksDir: string): Promise<Map<string, string>> {
+    let allFiles: string[];
+    if (this.storage) {
+      allFiles = await this.storage.readdirNames(StoragePaths.sceneBlocksDir, ".md");
+    } else {
+      const fs = await import("node:fs/promises");
+      allFiles = (await fs.default.readdir(sceneBlocksDir)).filter((f: string) => f.endsWith(".md"));
+    }
+    const snapshot = new Map<string, string>();
+    for (const file of allFiles) {
+      snapshot.set(file, (await this.readSceneFile(sceneBlocksDir, file)) ?? "");
+    }
+    return snapshot;
+  }
+
+  private async readSceneFile(sceneBlocksDir: string, filename: string): Promise<string | null> {
+    if (this.storage) {
+      return this.storage.readFile(`${StoragePaths.sceneBlocksDir}${filename}`);
+    }
+    const fs = await import("node:fs/promises");
+    const path = await import("node:path");
+    return fs.default.readFile(path.default.join(sceneBlocksDir, filename), "utf-8");
+  }
+
+  private async writeSceneFile(sceneBlocksDir: string, filename: string, content: string): Promise<void> {
+    if (this.storage) {
+      await this.storage.writeFile(`${StoragePaths.sceneBlocksDir}${filename}`, content);
+      return;
+    }
+    const fs = await import("node:fs/promises");
+    const path = await import("node:path");
+    await fs.default.writeFile(path.default.join(sceneBlocksDir, filename), content, "utf-8");
   }
 
   /**
@@ -668,6 +783,21 @@ export class SceneExtractor {
       await fs.default.writeFile(path.default.join(this.dataDir, "persona.md"), updated, "utf-8");
     }
   }
+}
+
+/**
+ * Scene files whose raw content differs between two snapshots, plus files of
+ * the `before` snapshot that are gone in `after`.
+ */
+function countChangedSceneFiles(before: Map<string, string>, after: Map<string, string>): number {
+  let changed = 0;
+  for (const [file, raw] of after) {
+    if (before.get(file) !== raw) changed++;
+  }
+  for (const file of before.keys()) {
+    if (!after.has(file)) changed++;
+  }
+  return changed;
 }
 
 function formatTimestamp(d: Date): string {

@@ -7,8 +7,10 @@
  * and StandaloneLLMRunner: read, write, edit.
  *
  * Scene files can be updated via:
- * - read + write (full rewrite) for large structural changes
- * - edit (targeted partial updates, e.g. updating a single section)
+ * - edit (targeted partial updates) — the ONLY way to update an existing file
+ * - read + write (full rewrite) for large structural changes — no longer
+ *   offered: a whole-file write-back of a long block could not finish
+ *   (2026-11-29 L2 chunking, D6); sceneSizeRule() states the size ceiling
  *
  * Security: The LLM is sandboxed to scene_blocks/ only (workspaceDir = scene_blocks/).
  * It has NO visibility into checkpoint, scene_index, persona.md, or any other system file.
@@ -32,6 +34,11 @@ export interface SceneExtractionPromptParams {
   existingSceneFiles?: string[];
   /** Maximum number of scene blocks allowed */
   maxScenes: number;
+  /**
+   * Hard body limit in characters (persona.sceneMaxChars). > 0 tells the model
+   * that oversized blocks are condensed by the system; omitted / <= 0 omits it.
+   */
+  sceneMaxChars?: number;
   /** Prompt family for L2 scene extraction (default: chat). */
   promptMode?: MemoryPromptMode;
 }
@@ -42,11 +49,40 @@ export interface SceneExtractionPromptResult {
 }
 
 // ============================
+// Size & update constraints shared by both variants (2026-11-29 L2 chunking, D6)
+// ============================
+
+/** Existing files are edited in place; `write` is for creating and for [DELETED]. */
+function sceneUpdateRule(): string {
+  return `4. **更新已有场景文件必须使用 edit**（参数：\`path\`=文件名, \`edits\`=[{\`oldText\`: 旧内容, \`newText\`: 新内容}]，一次可给多处）。**禁止 read 整个文件后再用 write 整体回写**——长文件整体回写极易超时截断、丢内容。**write 只用于创建新文件和写 \`[DELETED]\` 标记**。`;
+}
+
+/**
+ * Body size ceiling. A block that outgrew the limit is condensed by the system
+ * after the run (SceneExtractor Phase 5c) — only said when the limit is on.
+ */
+function sceneSizeRule(sceneMaxChars: number): string {
+  const cap = sceneMaxChars > 0
+    ? `，**硬上限 ${sceneMaxChars} 字符**——超限的文件会在本轮结束后被系统自动压缩，压缩可能丢失细节`
+    : "";
+  return `8. **场景文件体积**：每个场景文件正文（不含 META）目标 1500 字符${cap}。UPDATE 是把新信息**合并改写**进对应章节（同步精简已被覆盖的旧内容），**不是在文末流水账式追加**。`;
+}
+
+/** Closing tool summary; mirrors sceneUpdateRule(). */
+function sceneFileOps(): string {
+  return `**执行文件操作**（必须使用工具）：
+   - 使用 **read** 读取需要更新的场景文件
+   - 使用 **edit** 更新已有场景文件（**唯一**的更新方式；**禁止 read 整个文件后再用 write 整体回写**）
+   - 使用 **write** 创建新文件
+   - **删除文件**：使用 **write**(\`path\`=文件名, \`content\`='[DELETED]') 写入删除标记。系统会自动清理这些文件。**重要**：只有 \`[DELETED]\` 标记会触发系统清理。写入空字符串会被系统拒绝，写入 \`[ARCHIVE]\`、\`[CONSOLIDATED]\` 等标记**不会删除文件**，文件会继续占用场景配额。`;
+}
+
+// ============================
 // System Prompt builder (role + constraints + workflow + output spec)
 // Contains maxScenes as a constraint parameter.
 // ============================
 
-function buildSceneSystemPrompt(maxScenes: number): string {
+function buildSceneSystemPrompt(maxScenes: number, sceneMaxChars: number): string {
   return `# Memory Consolidation Architect
 
 **输出语言**：\`.md\` 场景文件的所有自然语言内容（文件名、章节标题、正文）使用与"New Memories List"中记忆相同的语言；META 字段名（created/updated/summary/heat）和 \`[DELETED]\` 等标记保持英文。模板中给出的中文章节标题（\`## 用户核心特征\` 等）作为结构骨架——非中文输出时请用目标语言的等价表达替换。
@@ -81,10 +117,11 @@ function buildSceneSystemPrompt(maxScenes: number): string {
 1. **所有文件操作使用相对文件名**（如 \`技术研究-Rust学习.md\`），当前工作目录已设为场景文件目录
 2. **read 只能读取用户消息中"已有场景文件清单"列出的文件**，禁止猜测或编造不在清单中的文件名
 3. **创建新场景文件时**，使用 **write** 工具。参数：\`path\`=文件名, \`content\`=完整内容
-4. **局部更新场景文件**：使用 **edit** 工具。参数：\`path\`=文件名, \`edits\`=[{\`oldText\`: 旧内容, \`newText\`: 新内容}]。对于大范围重写或结构性变更，建议使用 **read** + **write** 整体重写。
+${sceneUpdateRule()}
 5. **场景索引和系统配置由工程系统自动维护**，你只需专注于操作 \`.md\` 场景文件
 6. **删除文件的唯一方式**：使用 **write** 工具将文件内容写为 \`[DELETED]\` 标记（\`path\`=文件名, \`content\`=\`[DELETED]\`）。系统会自动清理带有此标记的文件。**禁止**写入空字符串（会被系统拒绝）。**禁止**用 \`[ARCHIVE]\`、\`[CONSOLIDATED]\` 等其他标记替代删除——只有 \`[DELETED]\` 标记会触发系统清理。
 7. **禁止创建报告/整合/汇总类文件**。你的输出必须是有意义的场景叙事文件（如"技术架构与工程实践.md"、"日常生活与工作节奏.md"）。禁止创建以 BATCH、REPORT、CONSOLIDATION、INTEGRATION、ARCHIVE、SUMMARY 等为前缀的文件。
+${sceneSizeRule(sceneMaxChars)}
 
 ## 📛 文件命名规范（强制）
 
@@ -141,7 +178,7 @@ function buildSceneSystemPrompt(maxScenes: number): string {
 **核心原则：默认策略是 UPDATE，不是 CREATE。** 当犹豫于 UPDATE 和 CREATE 之间时，选择 UPDATE。
 
 策略选择（按优先级排序）：
-1. **UPDATE（更新）**【首选策略】: 如果存在相关的 Block（基于摘要或文件名的相似性），先用 **read** 读取文件内的具体信息，再锁定该 Block 进行更新（**write** 整体重写 或 **edit** 局部替换）
+1. **UPDATE（更新）**【首选策略】: 如果存在相关的 Block（基于摘要或文件名的相似性），先用 **read** 读取文件内的具体信息，再用 **edit** 局部更新（可一次给多处 edits）
 2. **MERGE（合并）**: 
    - 合并的新 block 应该是生成概括性更强的场景，包含已有的多个相似场景
    - **强制合并**：当前 Block 总数 **≥ ${maxScenes}** 时，必须先将多个相似记忆合并
@@ -156,16 +193,15 @@ function buildSceneSystemPrompt(maxScenes: number): string {
 **示例 A：新记忆整合进已有 block（UPDATE - 原地更新）**
 **具体操作步骤（工具调用）**：
 1. **read**(\`path\`='Python后端开发.md') → 获取已有内容 A
-2. 分析新记忆 + 已有内容 A → 整合生成新内容 B（\`heat = 旧heat + 1\`）
-3. **write**(\`path\`='Python后端开发.md', \`content\`=B) → **整体重写该场景文件**
-   或 **edit**(\`path\`='Python后端开发.md', \`edits\`=[{\`oldText\`: 旧章节, \`newText\`: 新章节}]) → **局部更新某部分**
+2. 分析新记忆 + 已有内容 A → 确定要合并改写的章节
+3. **edit**(\`path\`='Python后端开发.md', \`edits\`=[{\`oldText\`: 旧章节, \`newText\`: 合并了新记忆的章节}, {\`oldText\`: 'heat: 5', \`newText\`: 'heat: 6'}]) → **局部更新**（updated / heat 也用 edit 改）
 
 **示例 B：合并多个 block（MERGE — 合并后必须删除旧文件）**
 **具体操作步骤（工具调用）**：
 1. **read**(\`path\`='Python后端开发.md') → 获取内容 A
 2. **read**(\`path\`='Go后端开发.md') → 获取内容 B
 3. 整合 A + B + 新记忆 → 生成新内容 C（\`heat = heatA + heatB + 1\`）
-4. **write**(\`path\`='后端开发技术栈.md', \`content\`=C) → 创建合并后的新文件
+4. **write**(\`path\`='后端开发技术栈.md', \`content\`=C) → 创建合并后的新文件（正文控制在 1500 字符内，用概括代替拼接全文）
 5. **write**(\`path\`='Python后端开发.md', \`content\`='[DELETED]') → **⚠️ 删除旧文件 A**
 6. **write**(\`path\`='Go后端开发.md', \`content\`='[DELETED]') → **⚠️ 删除旧文件 B**
 **关键**：步骤 5-6 是必须的！不执行删除 = 文件总数不减少 = 合并无效。
@@ -248,14 +284,10 @@ reason: 具体原因描述
 [/PERSONA_UPDATE_REQUEST]
 
 
-**执行文件操作**（必须使用工具）：
-   - 使用 **read** 读取需要更新的场景文件
-   - 使用 **write** 创建新文件或**整体重写**已有场景文件
-   - 使用 **edit** 对场景文件进行**局部更新**（如只更新某个章节）
-   - **删除文件**：使用 **write**(\`path\`=文件名, \`content\`='[DELETED]') 写入删除标记。系统会自动清理这些文件。**重要**：只有 \`[DELETED]\` 标记会触发系统清理。写入空字符串会被系统拒绝，写入 \`[ARCHIVE]\`、\`[CONSOLIDATED]\` 等标记**不会删除文件**，文件会继续占用场景配额。`;
+${sceneFileOps()}`;
 }
 
-function buildWorkSceneSystemPrompt(maxScenes: number): string {
+function buildWorkSceneSystemPrompt(maxScenes: number, sceneMaxChars: number): string {
   return `# Team Work Method Memory Consolidation Architect
 
 **输出语言**：\`.md\` 场景文件的所有自然语言内容（文件名、章节标题、正文）使用与 "New Memories List" 中记忆相同的语言；META 字段名（created/updated/summary/heat）和 \`[DELETED]\` 等标记保持英文。模板中的中文章节标题仅作为结构骨架，非中文输出时请用目标语言的等价表达替换。
@@ -311,10 +343,11 @@ function buildWorkSceneSystemPrompt(maxScenes: number): string {
 1. **所有文件操作使用相对文件名**（如 \`Agent-Memory-群聊抽取.md\`），当前工作目录已设为场景文件目录。
 2. **read 只能读取用户消息中"已有场景文件清单"列出的文件**，禁止猜测或编造不在清单中的文件名。
 3. **创建新场景文件时**，使用 **write** 工具。参数：\`path\`=文件名, \`content\`=完整内容。
-4. **局部更新场景文件**：使用 **edit** 工具。参数：\`path\`=文件名, \`edits\`=[{\`oldText\`: 旧内容, \`newText\`: 新内容}]。对于大范围重写或结构性变更，建议使用 **read** + **write** 整体重写。
+${sceneUpdateRule()}
 5. **场景索引和系统配置由工程系统自动维护**，你只需专注于操作 \`.md\` 场景文件。
 6. **删除文件的唯一方式**：使用 **write** 工具将文件内容写为 \`[DELETED]\` 标记（\`path\`=文件名, \`content\`=\`[DELETED]\`）。系统会自动清理带有此标记的文件。**禁止**写入空字符串。**禁止**用 \`[ARCHIVE]\`、\`[CONSOLIDATED]\` 等其他标记替代删除。
 7. **禁止创建报告/整合/汇总类文件**。你的输出必须是有意义的工作场景文件，如 \`Agent-Memory-群聊抽取.md\`、\`后端接口-查询能力.md\`、\`团队记忆-SOP与禁忌.md\`。禁止创建以 BATCH、REPORT、CONSOLIDATION、INTEGRATION、ARCHIVE、SUMMARY 等为前缀的文件。
+${sceneSizeRule(sceneMaxChars)}
 
 ---
 
@@ -398,7 +431,7 @@ function buildWorkSceneSystemPrompt(maxScenes: number): string {
 1. **UPDATE（更新）【首选策略】**
    - 如果存在相关 Block，先用 **read** 读取文件内容，再锁定该 Block 更新。
    - 适合：同一项目、模块、任务、方法、资产的补充或状态变化。
-   - 可使用 **write** 整体重写，或 **edit** 局部替换。
+   - 已有文件只用 **edit** 做局部更新（见上方「文件操作约束」第 4 条）。
 
 2. **MERGE（合并）**
    - 合并后的新 block 应该是概括性更强的工作场景，包含多个相似场景。
@@ -518,15 +551,13 @@ reason: 具体原因描述
 
 ---
 
-**执行文件操作（必须使用工具）**：
-- 使用 **read** 读取需要更新的场景文件。
-- 使用 **write** 创建新文件或整体重写已有场景文件。
-- 使用 **edit** 对场景文件进行局部更新。
-- **删除文件**：使用 **write**(\`path\`=文件名, \`content\`='[DELETED]') 写入删除标记。系统会自动清理这些文件。**重要**：只有 \`[DELETED]\` 标记会触发系统清理。写入空字符串会被系统拒绝，写入 \`[ARCHIVE]\`、\`[CONSOLIDATED]\` 等标记不会删除文件。`;
+${sceneFileOps()}`;
 }
 
-function getSceneSystemPrompt(maxScenes: number, promptMode: MemoryPromptMode = "chat"): string {
-  return promptMode === "code" ? buildWorkSceneSystemPrompt(maxScenes) : buildSceneSystemPrompt(maxScenes);
+function getSceneSystemPrompt(maxScenes: number, promptMode: MemoryPromptMode = "chat", sceneMaxChars = 0): string {
+  return promptMode === "code"
+    ? buildWorkSceneSystemPrompt(maxScenes, sceneMaxChars)
+    : buildSceneSystemPrompt(maxScenes, sceneMaxChars);
 }
 
 // ============================
@@ -541,6 +572,7 @@ export function buildSceneExtractionPrompt(params: SceneExtractionPromptParams):
     sceneCountWarning,
     existingSceneFiles,
     maxScenes,
+    sceneMaxChars = 0,
     promptMode = "chat",
   } = params;
 
@@ -566,7 +598,7 @@ ${currentTimestamp}
 ${fileListSection}`;
 
   return {
-    systemPrompt: getSceneSystemPrompt(maxScenes, promptMode),
+    systemPrompt: getSceneSystemPrompt(maxScenes, promptMode, sceneMaxChars),
     userPrompt,
   };
 }

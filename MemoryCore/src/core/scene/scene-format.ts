@@ -48,6 +48,15 @@ export function parseSceneBlock(raw: string, filename: string): SceneBlock {
 }
 
 /**
+ * Whether the file carries a META header at all. parseSceneBlock() reports the
+ * same default meta for "no header" and for "header with every field empty",
+ * so a caller that must preserve the file's shape checks this instead.
+ */
+export function hasSceneMeta(raw: string): boolean {
+  return raw.includes(META_START) && raw.includes(META_END);
+}
+
+/**
  * Format a Scene Block back into file content.
  */
 export function formatSceneBlock(meta: SceneBlockMeta, content: string): string {

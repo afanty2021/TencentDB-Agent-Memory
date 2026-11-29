@@ -24,9 +24,10 @@ import os from "node:os";
 import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { extractScript, extractCalls, metricCalls, queryCalls, store, events } = vi.hoisted(() => ({
+const { extractScript, extractCalls, extractorOpts, metricCalls, queryCalls, store, events } = vi.hoisted(() => ({
   extractScript: [] as Array<(memories: Array<{ id?: string }>) => Record<string, unknown>>,
   extractCalls: [] as Array<Array<string | undefined>>,
+  extractorOpts: [] as Array<Record<string, unknown>>,
   metricCalls: [] as Array<{ event: string; data: Record<string, unknown> }>,
   queryCalls: [] as Array<{ updatedAfter?: string }>,
   store: {
@@ -37,6 +38,9 @@ const { extractScript, extractCalls, metricCalls, queryCalls, store, events } = 
 
 vi.mock("../../core/scene/scene-extractor.js", () => ({
   SceneExtractor: class {
+    constructor(opts: Record<string, unknown>) {
+      extractorOpts.push(opts);
+    }
     async extract(memories: Array<{ id?: string }>) {
       extractCalls.push(memories.map((m) => m.id));
       const step = extractScript.shift();
@@ -129,12 +133,12 @@ function makeCursorStore(opts: { holdStreak?: () => number; advanceFails?: boole
   return { cursorStore, advances, holds };
 }
 
-function makeRunner(cursorStore: L2CursorStore, cfgOverrides: Record<string, unknown> = {}) {
+function makeRunner(cursorStore: L2CursorStore, cfgOverrides: Record<string, unknown> = {}, personaOverrides: Record<string, unknown> = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "tdai-l2-chunk-"));
   const lines = { debug: [] as string[], info: [] as string[], warn: [] as string[], error: [] as string[] };
   const runner = createL2Runner({
     pluginDataDir: dataDir,
-    cfg: parseConfig({ pipeline: { l2MaxRecordsPerChunk: 20, l2MaxChunksPerRun: 3, ...cfgOverrides } }),
+    cfg: parseConfig({ pipeline: { l2MaxRecordsPerChunk: 20, l2MaxChunksPerRun: 3, ...cfgOverrides }, persona: personaOverrides }),
     openclawConfig: undefined,
     vectorStore: { isDegraded: () => false } as unknown as IMemoryStore,
     logger: {
@@ -164,6 +168,7 @@ function makeRunner(cursorStore: L2CursorStore, cfgOverrides: Record<string, unk
 beforeEach(() => {
   extractScript.length = 0;
   extractCalls.length = 0;
+  extractorOpts.length = 0;
   metricCalls.length = 0;
   queryCalls.length = 0;
   store.records = [];
@@ -391,5 +396,31 @@ describe("createL2Runner — chunk loop", () => {
     const result = await h.run();
     expect(extractCalls.map(ids)).toEqual([range(0, 24)]);
     expect(result).toMatchObject({ processed: 25, hasMore: false });
+  });
+});
+
+describe("createL2Runner — scene size governance wiring (2026-11-29 L2 chunking, D6)", () => {
+  it("hands persona.sceneMaxChars / sceneCondenseTargetChars (defaults 6000 / 2500) to every extractor", async () => {
+    seed(45);
+    extractScript.push(ok, ok, ok);
+    const h = makeRunner(makeCursorStore().cursorStore);
+
+    await h.run();
+
+    expect(extractorOpts).toHaveLength(3);
+    for (const opts of extractorOpts) {
+      expect(opts).toMatchObject({ sceneMaxChars: 6000, sceneCondenseTargetChars: 2500 });
+    }
+  });
+
+  it("honors config overrides; 0 turns governance off at the extractor", async () => {
+    seed(5);
+    extractScript.push(ok);
+    const h = makeRunner(makeCursorStore().cursorStore, {}, { sceneMaxChars: 0, sceneCondenseTargetChars: 1234 });
+
+    await h.run();
+
+    expect(extractorOpts).toHaveLength(1);
+    expect(extractorOpts[0]).toMatchObject({ sceneMaxChars: 0, sceneCondenseTargetChars: 1234 });
   });
 });
