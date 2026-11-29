@@ -63,6 +63,16 @@ export interface PersonaConfig {
   model?: string;
   /** Prompt family for L2/L3 prompts (default: chat; code prompts will be wired as they are added). */
   promptMode: MemoryPromptMode;
+  /**
+   * Scene size governance (2026-11-29 L2 chunking): a scene block whose body
+   * (minus META) exceeds this many characters is condensed by one text-only LLM
+   * call after extraction. 0 disables. Default 6000 — normal blocks are
+   * 1.6k–3k characters; live had grown to 46k (one `read` = +43k context tokens,
+   * a whole-file rewrite could not finish).
+   */
+  sceneMaxChars: number;
+  /** Target body size (characters) of a condensation. Ignored when sceneMaxChars is 0. */
+  sceneCondenseTargetChars: number;
 }
 
 /** Pipeline trigger settings (L1→L2→L3 scheduling). */
@@ -81,6 +91,18 @@ export interface PipelineTriggerConfig {
   l2MaxIntervalSeconds: number;
   /** Sessions inactive longer than this (hours) stop L2 polling (default: 24) */
   sessionActiveWindowHours: number;
+  /**
+   * L2 input chunking (2026-11-29): max L1 records fed to one scene-extraction
+   * LLM run. Records sharing the boundary record's updated_time are kept
+   * together, so a chunk may exceed this by a few. Default 20 =
+   * extraction.maxMemoriesPerSession, i.e. one L1 round's output — a steady
+   * state L2 never chunks, only a backlog does. <= 0 disables chunking.
+   */
+  l2MaxRecordsPerChunk: number;
+  /** Max chunks one L2 task extracts before handing the rest to a follow-up run (default: 3). */
+  l2MaxChunksPerRun: number;
+  /** Delay before the follow-up L2 run when records remain past the chunk budget (default: 60 s). */
+  l2DrainDelaySeconds: number;
 }
 
 /** Recall settings — controls memory retrieval for context injection. */
@@ -585,6 +607,8 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
       sceneBackupCount: num(personaGroup, "sceneBackupCount") ?? 10,
       model: optStr(personaGroup, "model"),
       promptMode: normalizePromptMode(str(personaGroup, "promptMode"), globalPromptMode),
+      sceneMaxChars: num(personaGroup, "sceneMaxChars") ?? 6000,
+      sceneCondenseTargetChars: num(personaGroup, "sceneCondenseTargetChars") ?? 2500,
     },
     pipeline: {
       everyNConversations: num(pipelineGroup, "everyNConversations") ?? 5,
@@ -594,6 +618,9 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
       l2MinIntervalSeconds: num(pipelineGroup, "l2MinIntervalSeconds") ?? 900,
       l2MaxIntervalSeconds: num(pipelineGroup, "l2MaxIntervalSeconds") ?? 3600,
       sessionActiveWindowHours: num(pipelineGroup, "sessionActiveWindowHours") ?? 24,
+      l2MaxRecordsPerChunk: num(pipelineGroup, "l2MaxRecordsPerChunk") ?? 20,
+      l2MaxChunksPerRun: num(pipelineGroup, "l2MaxChunksPerRun") ?? 3,
+      l2DrainDelaySeconds: num(pipelineGroup, "l2DrainDelaySeconds") ?? 60,
     },
     recall: {
       enabled: bool(recallGroup, "enabled") ?? true,

@@ -77,7 +77,7 @@
  */
 
 import type { PipelineSessionState } from "./checkpoint.js";
-import type { L2ChunkAbandonReason } from "./l2-chunk-policy.js";
+import { l2HoldRetryDelayMs, type L2ChunkAbandonReason } from "./l2-chunk-policy.js";
 import { SessionFilter } from "./session-filter.js";
 import { ManagedTimer } from "./managed-timer.js";
 import { SerialQueue } from "./serial-queue.js";
@@ -138,6 +138,11 @@ export interface PipelineConfig {
      * Prevents wasting resources on abandoned sessions.
      */
     sessionActiveWindowHours: number;
+    /**
+     * Delay before the follow-up run when L2 stopped on its chunk budget and
+     * eligible records remain (2026-11-29 L2 chunking). Optional, default 60.
+     */
+    drainDelaySeconds?: number;
   };
 }
 
@@ -247,6 +252,13 @@ interface SessionTimerState {
   l1Idle: ManagedTimer;
   /** L2 schedule timer (downward-only): next L2 fire time, only moves earlier. */
   l2Schedule: ManagedTimer;
+  /**
+   * What the pending l2Schedule timer is for (2026-11-29 L2 chunking): a
+   * backlog drain, a held-chunk retry, or null (the ordinary L1-delay /
+   * maxInterval kind). A held-retry timer must not be pulled earlier by L1
+   * events and is cancelled — not flushed — on shutdown.
+   */
+  l2FollowUp: "drain" | "held-retry" | null;
   /** Whether an L1 task is already queued or running for this session. */
   l1Queued: boolean;
   /** Whether an L2 task is already queued or running for this session. */
@@ -264,6 +276,8 @@ export class MemoryPipelineManager {
   private readonly l2MinIntervalMs: number;
   private readonly l2MaxIntervalMs: number;
   private readonly sessionActiveWindowMs: number;
+  /** Delay of the follow-up run after an L2 run that stopped on its chunk budget. */
+  private readonly l2DrainDelayMs: number;
 
   /** Delay before retrying a failed L1 (ms). */
   private readonly L1_RETRY_DELAY_MS = 30_000; // 30 seconds
@@ -321,6 +335,8 @@ export class MemoryPipelineManager {
     this.l2MinIntervalMs = config.l2.minIntervalSeconds * 1000;
     this.l2MaxIntervalMs = config.l2.maxIntervalSeconds * 1000;
     this.sessionActiveWindowMs = config.l2.sessionActiveWindowHours * 60 * 60 * 1000;
+    // 0 / negative / missing would arm a 0 ms drain — a hot loop.
+    this.l2DrainDelayMs = (config.l2.drainDelaySeconds && config.l2.drainDelaySeconds > 0 ? config.l2.drainDelaySeconds : 60) * 1000;
     this.logger = logger;
     this.sessionFilter = sessionFilter ?? new SessionFilter();
 
@@ -641,10 +657,18 @@ export class MemoryPipelineManager {
 
     // Step 3: Flush all L2 schedule timers
     for (const [sessionKey, timers] of this.sessionTimers) {
-      if (timers.l2Schedule.pending) {
-        this.logger?.debug?.(`${TAG} [${sessionKey}] Flush: triggering L2 schedule timer`);
-        timers.l2Schedule.flush();
+      if (!timers.l2Schedule.pending) continue;
+      if (timers.l2FollowUp === "held-retry") {
+        // Not a waiting backlog — a chunk that keeps failing. Retrying it inside
+        // a timed shutdown only burns another call; the durable hold streak
+        // carries on at the next trigger.
+        this.logger?.debug?.(`${TAG} [${sessionKey}] Flush: cancelling pending held-retry timer`);
+        timers.l2Schedule.cancel();
+        timers.l2FollowUp = null;
+        continue;
       }
+      this.logger?.debug?.(`${TAG} [${sessionKey}] Flush: triggering L2 schedule timer`);
+      timers.l2Schedule.flush();
     }
 
     // Step 4: Wait for all remaining queues to drain
@@ -885,6 +909,15 @@ export class MemoryPipelineManager {
     const timers = this.getOrCreateTimers(sessionKey);
     const now = Date.now();
 
+    // A held-chunk retry keeps its backoff: new L1 data does not help a chunk
+    // that keeps failing, it only burns another call against the same failure.
+    if (timers.l2FollowUp === "held-retry") {
+      this.logger?.debug?.(
+        `${TAG} [${sessionKey}] L2 timer not advanced: a held-chunk retry is pending (${Math.round((timers.l2Schedule.scheduledTime - now) / 1000)}s)`,
+      );
+      return;
+    }
+
     // Compute the floor: lastL2 + minInterval (rate-limit protection)
     const lastL2 = this.l2LastRunTime.get(sessionKey) ?? 0;
     const minIntervalFloor = lastL2 > 0 ? lastL2 + this.l2MinIntervalMs : 0;
@@ -918,10 +951,30 @@ export class MemoryPipelineManager {
 
     const timers = this.getOrCreateTimers(sessionKey);
     const fireAt = Date.now() + this.l2MaxIntervalMs;
+    timers.l2FollowUp = null;
     timers.l2Schedule.scheduleAt(fireAt, () => this.onL2TimerFired(sessionKey, "max-interval"));
 
     this.logger?.debug?.(
       `${TAG} [${sessionKey}] L2 maxInterval timer armed: ${Math.round(this.l2MaxIntervalMs / 1000)}s`,
+    );
+  }
+
+  /**
+   * Arm a follow-up L2 run (2026-11-29 L2 chunking): "drain" when the run
+   * stopped on its chunk budget with eligible records left, "held-retry" when a
+   * chunk failed and the backlog waits on its backoff. Replaces any pending
+   * timer — the backlogs behind it are what the next run is for.
+   */
+  private armL2FollowUp(sessionKey: string, delayMs: number, kind: "drain" | "held-retry"): void {
+    if (this.destroyed) return;
+
+    const timers = this.getOrCreateTimers(sessionKey);
+    const fireAt = Date.now() + Math.max(0, delayMs);
+    timers.l2FollowUp = kind;
+    timers.l2Schedule.scheduleAt(fireAt, () => this.onL2TimerFired(sessionKey, kind));
+
+    this.logger?.debug?.(
+      `${TAG} [${sessionKey}] L2 ${kind === "drain" ? "drain" : "held-retry"} timer armed: ${Math.round(Math.max(0, delayMs) / 1000)}s`,
     );
   }
 
@@ -936,10 +989,16 @@ export class MemoryPipelineManager {
    * - "delay-after-l1": fired shortly after L1 completed — skip cold check
    *   because L1 completion itself proves recent activity.
    * - "max-interval": periodic timer — apply cold check normally.
+   * - "drain" / "held-retry": work is already waiting (2026-11-29 L2 chunking);
+   *   session activity is irrelevant, skip cold check.
    */
-  private onL2TimerFired(sessionKey: string, source: "delay-after-l1" | "max-interval"): void {
+  private onL2TimerFired(
+    sessionKey: string,
+    source: "delay-after-l1" | "max-interval" | "drain" | "held-retry",
+  ): void {
     const state = this.sessionStates.get(sessionKey);
     if (!state) return;
+    this.getOrCreateTimers(sessionKey).l2FollowUp = null;
 
     const now = Date.now();
 
@@ -967,6 +1026,7 @@ export class MemoryPipelineManager {
 
     // Cancel any pending L2 timer (we're about to run L2)
     timers.l2Schedule.cancel();
+    timers.l2FollowUp = null;
 
     // Conflict detection: warn if L2 is already queued
     if (timers.l2Queued) {
@@ -1008,11 +1068,20 @@ export class MemoryPipelineManager {
 
     let result: L2RunnerResult | void;
     try {
-      result = await this.l2Runner(sessionKey, cursor);
+      result = await this.l2Runner(sessionKey, cursor, {
+        // Each chunk's cursor as soon as it is booked durably: a run that dies
+        // after a consumed chunk must not redo that chunk next time.
+        onCursorAdvanced: (advanced) => {
+          state.last_extraction_updated_time = advanced;
+        },
+      });
     } catch (err) {
       this.logger?.error(
         `${TAG} [${sessionKey}] L2 runner failed: ${err instanceof Error ? err.stack ?? err.message : String(err)}`,
       );
+      if (state.last_extraction_updated_time !== (cursor ?? "")) {
+        await this.persistStates();
+      }
       // Even on failure, arm maxInterval so we retry eventually
       this.armL2MaxInterval(sessionKey);
       return;
@@ -1051,6 +1120,27 @@ export class MemoryPipelineManager {
     await this.persistStates();
 
     this.logger?.debug?.(`${TAG} [${sessionKey}] L2 complete`);
+
+    if (result?.held) {
+      // A chunk failed and holds the backlog (2026-11-29 L2 chunking): retry
+      // on the runner's backoff. L3 only runs if this run consumed chunks
+      // before the hold — a zero-progress held round produced nothing for it.
+      this.armL2FollowUp(
+        sessionKey,
+        result.heldRetryDelayMs && result.heldRetryDelayMs > 0 ? result.heldRetryDelayMs : l2HoldRetryDelayMs(result.holdCount ?? 1),
+        "held-retry",
+      );
+      if ((result.processed ?? 0) > 0) this.triggerL3();
+      return;
+    }
+
+    if (result?.hasMore) {
+      // Chunk budget spent with eligible records left: drain with a follow-up
+      // run instead of waiting out maxInterval.
+      this.armL2FollowUp(sessionKey, this.l2DrainDelayMs, "drain");
+      this.triggerL3();
+      return;
+    }
 
     // Arm the maxInterval timer for the next cycle
     this.armL2MaxInterval(sessionKey);
@@ -1146,6 +1236,7 @@ export class MemoryPipelineManager {
       timers = {
         l1Idle: new ManagedTimer(`L1-idle:${sessionKey}`, isDestroyed),
         l2Schedule: new ManagedTimer(`L2-schedule:${sessionKey}`, isDestroyed),
+        l2FollowUp: null,
         l1Queued: false,
         l2Queued: false,
         l1RetryCount: 0,

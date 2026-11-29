@@ -65,7 +65,13 @@ import {
 } from "../core/profile/profile-sync.js";
 import { createScopedStorageAdapter, scopeProfileStorageView, StorageAdapter } from "../core/storage/adapter.js";
 import type { Logger } from "../core/types.js";
-import type { L2CursorStore } from "./l2-chunk-policy.js";
+import {
+  L2_HOLD_POLICY,
+  l2AbandonReason,
+  l2HoldRetryDelayMs,
+  sliceL2Chunk,
+  type L2CursorStore,
+} from "./l2-chunk-policy.js";
 
 const TAG = "[memory-tdai] [pipeline-factory]";
 
@@ -791,9 +797,16 @@ export function createPersister(
 /**
  * Create the standard L2 runner function (scene extraction).
  *
- * Reads L1 memory records (incremental via VectorStore or JSONL fallback),
- * runs SceneExtractor, and returns the latest cursor for pipeline-manager
- * to track incremental progress.
+ * Reads the eligible L1 memory records past `cursor` (VectorStore, store order
+ * = `ORDER BY updated_time ASC`), slices them into bounded chunks and runs one
+ * SceneExtractor per isolation scope per chunk — each a fresh LLM context that
+ * sees the scenes the previous chunk just wrote. The record-timestamp cursor is
+ * booked after every consumed chunk (2026-11-29 L2 chunking).
+ *
+ * Why chunks: one run used to feed every eligible record into a single
+ * tool-calling LLM run. 128 records ≈ 31k prompt tokens; with the tool results
+ * piling up the context reached 74k tokens and the upstream cut the request at
+ * ~300 s — four live attempts, zero consumption (session …094d1579).
  *
  * Used by both `index.ts` (live runtime) and `seed-runtime.ts` (seed CLI).
  */
@@ -825,6 +838,8 @@ export function createL2Runner(opts: {
   const cursorStore: L2CursorStore = opts.cursorStore ?? { advance: async () => {}, hold: async () => 1 };
   let profileBaseline = new Map<string, { version: number; contentMd5: string; createdAtMs: number }>();
 
+  type L2Record = { content: string; created_at: string; id: string; updatedAt: string; teamId?: string; userId?: string; agentId?: string; sessionId?: string; taskId?: string };
+
   return async (sessionKey: string, cursor?: string, hooks?: L2RunHooks) => {
     const profileFilter = parseProfileL2Key(sessionKey);
     logger.debug?.(
@@ -836,230 +851,322 @@ export function createL2Runner(opts: {
       return;
     }
 
-    let records: Array<{ content: string; created_at: string; id: string; updatedAt: string; teamId?: string; userId?: string; agentId?: string; sessionId?: string; taskId?: string }>;
-
-    if (vectorStore && !vectorStore.isDegraded()) {
-      const { queryMemoryRecords } = await import("../core/record/l1-reader.js");
-      const memRecords = await queryMemoryRecords(vectorStore, profileFilter ? {
-        teamId: profileFilter.teamId,
-        userId: profileFilter.userId,
-        agentId: profileFilter.agentId,
-        sessionId: profileFilter.sessionId,
-        updatedAfter: cursor,
-      } : {
-        sessionKey,
-        updatedAfter: cursor,
-      }, logger);
-
-      if (memRecords.length === 0) {
-        logger.debug?.(
-          `${TAG} [L2] No new L1 records since cursor (session=${sessionKey}, updatedAfter=${cursor ?? "(full)"}), skipping scene extraction`,
-        );
-        return { skipped: true };
-      }
-
-      logger.debug?.(
-        `${TAG} [L2] Incremental query returned ${memRecords.length} record(s) (session=${sessionKey})`,
-      );
-
-      records = memRecords.map((r) => ({
-        content: r.content,
-        created_at: r.createdAt,
-        id: r.id,
-        updatedAt: r.updatedAt,
-        teamId: r.teamId,
-        userId: r.userId,
-        agentId: r.agentId,
-        sessionId: r.sessionId,
-        taskId: r.taskId,
-      }));
-    } else {
+    if (!vectorStore || vectorStore.isDegraded()) {
       throw new Error(`${TAG} [L2] VectorStore unavailable — cannot read L1 memories for scene extraction (session=${sessionKey})`);
     }
 
-    if (records.length === 0) {
-      logger.debug?.(`${TAG} [L2] No new L1 records found (session=${sessionKey}), skipping scene extraction`);
-      return;
+    // Store order is the cursor order: the next chunk is read with
+    // `updated_time > cursor`, so nothing here may re-sort the records.
+    const { queryMemoryRecords } = await import("../core/record/l1-reader.js");
+    const memRecords = await queryMemoryRecords(vectorStore, profileFilter ? {
+      teamId: profileFilter.teamId,
+      userId: profileFilter.userId,
+      agentId: profileFilter.agentId,
+      sessionId: profileFilter.sessionId,
+      updatedAfter: cursor,
+    } : {
+      sessionKey,
+      updatedAfter: cursor,
+    }, logger);
+
+    if (memRecords.length === 0) {
+      logger.debug?.(
+        `${TAG} [L2] No new L1 records since cursor (session=${sessionKey}, updatedAfter=${cursor ?? "(full)"}), skipping scene extraction`,
+      );
+      return { skipped: true };
     }
 
-    const grouped = new Map<string, typeof records>();
-    for (const record of records) {
-      const key = buildIsolationScope(record);
-      const list = grouped.get(key) ?? [];
-      list.push(record);
-      grouped.set(key, list);
-    }
-
-    let processedTotal = 0;
-    let anyEmptyExtraction = false;
-    const l2PromptTargets = [...grouped.values()].map((groupRecords) => ({
-      teamId: groupRecords[0]?.teamId,
-      agentId: groupRecords[0]?.agentId,
-      layer: "l2" as const,
+    const records: L2Record[] = memRecords.map((r) => ({
+      content: r.content,
+      created_at: r.createdAt,
+      id: r.id,
+      updatedAt: r.updatedAt,
+      teamId: r.teamId,
+      userId: r.userId,
+      agentId: r.agentId,
+      sessionId: r.sessionId,
+      taskId: r.taskId,
     }));
-    const l2Prompts = await resolveMemoryPrompts(vectorStore, l2PromptTargets);
-    for (const groupRecords of grouped.values()) {
-      const ctx = groupRecords[0];
-      const groupStorage = scopedStorage(storage, ctx);
-      const groupDataDir = scopedDataDir(pluginDataDir, ctx);
-      const groupScope = buildIsolationScope(ctx);
-      const groupProfileOptions = profileOptionsForScope(groupScope);
-      const groupBaseline = vectorStore?.pullProfiles && !vectorStore.isDegraded()
-        ? await pullProfilesToLocal(groupDataDir, vectorStore, logger, groupStorage, groupProfileOptions)
-        : profileBaseline;
 
-      const extractor = new SceneExtractor({
-        dataDir: groupDataDir,
-        config: openclawConfig!,
-        model: cfg.persona.model,
-        promptMode: cfg.persona.promptMode,
-        memoryPrompt: l2Prompts.get(memoryPromptResolveKey({
-          teamId: ctx.teamId,
-          agentId: ctx.agentId,
+    // A budget of 0 (or garbage) would consume nothing and report hasMore
+    // forever — the drain would spin. One chunk is the floor.
+    const rawMaxChunks = cfg.pipeline.l2MaxChunksPerRun;
+    const maxChunks = Number.isFinite(rawMaxChunks) && rawMaxChunks >= 1 ? Math.floor(rawMaxChunks) : 1;
+    logger.info(
+      `${TAG} [L2] ${records.length} eligible record(s) since cursor (session=${sessionKey}, ` +
+      `updatedAfter=${cursor ?? "(full)"}); chunk size=${cfg.pipeline.l2MaxRecordsPerChunk}, at most ${maxChunks} chunk(s) this run`,
+    );
+
+    // One prompt resolution for the whole backlog: targets are the scopes that
+    // actually occur in the records; the map is read per chunk.
+    const l2Prompts = await resolveMemoryPrompts(vectorStore, records.map((record) => ({
+      teamId: record.teamId,
+      agentId: record.agentId,
+      layer: "l2" as const,
+    })));
+    const promptFor = (ctx: L2Record) => l2Prompts.get(memoryPromptResolveKey({
+      teamId: ctx.teamId,
+      agentId: ctx.agentId,
+      layer: "l2",
+    }));
+
+    let consumed = 0;
+    let latestCursor = cursor;
+    let chunkNo = 0;
+
+    while (consumed < records.length) {
+      if (chunkNo >= maxChunks) {
+        // Run budget spent: the rest stays eligible past `latestCursor`.
+        return { latestCursor, hasMore: true, processed: consumed };
+      }
+      chunkNo += 1;
+      const chunkOffset = consumed;
+      const chunk = sliceL2Chunk(records.slice(chunkOffset), cfg.pipeline.l2MaxRecordsPerChunk);
+      // The hold streak is pinned to where this chunk starts (= where the
+      // previous one was booked); "" is "nothing consumed yet".
+      const chunkStartCursor = latestCursor ?? "";
+      const chunkEndCursor = chunk[chunk.length - 1]!.updatedAt;
+
+      // Slice first, then group by isolation scope INSIDE the chunk — the
+      // cursor may only ever move over records this chunk actually handled.
+      const grouped = new Map<string, L2Record[]>();
+      for (const record of chunk) {
+        const key = buildIsolationScope(record);
+        const list = grouped.get(key) ?? [];
+        list.push(record);
+        grouped.set(key, list);
+      }
+
+      logger.info(
+        `${TAG} [L2] chunk ${chunkNo}/${maxChunks} session=${sessionKey}: records ${chunkOffset + 1}-${chunkOffset + chunk.length} ` +
+        `of ${records.length} in ${grouped.size} scope(s), cursor=${chunkStartCursor || "(start)"}`,
+      );
+
+      let anyFailed = false;
+      let anyNoChange = false;
+      const failures: LlmFailureInfo[] = [];
+
+      for (const groupRecords of grouped.values()) {
+        const ctx = groupRecords[0]!;
+        const groupStorage = scopedStorage(storage, ctx);
+        const groupDataDir = scopedDataDir(pluginDataDir, ctx);
+        const groupScope = buildIsolationScope(ctx);
+        const groupProfileOptions = profileOptionsForScope(groupScope);
+        const groupBaseline = vectorStore.pullProfiles && !vectorStore.isDegraded()
+          ? await pullProfilesToLocal(groupDataDir, vectorStore, logger, groupStorage, groupProfileOptions)
+          : profileBaseline;
+
+        // A fresh extractor per chunk: a new LLM context that reloads the scene
+        // index and so sees what the previous chunk wrote.
+        const extractor = new SceneExtractor({
+          dataDir: groupDataDir,
+          config: openclawConfig!,
+          model: cfg.persona.model,
+          promptMode: cfg.persona.promptMode,
+          memoryPrompt: promptFor(ctx),
+          maxScenes: cfg.persona.maxScenes,
+          sceneBackupCount: cfg.persona.sceneBackupCount,
+          logger,
+          instanceId,
+          llmRunner,
+          storage: groupStorage,
+          // 2026-11-29 补救实测：不传时 SceneExtractor 用自带的 300_000 缺省，把
+          // 配置的 llm.timeoutMs 整轮预算顶掉——128 条记录的工具轮 seq1 154s +
+          // seq2 在 ~300s 处被掐断，批次永远跑不完（每轮白跑、游标扣住）。
+          // 继承 memory.llm.timeoutMs（gateway 侧由顶层 llm 块 splice 进来）。
+          timeoutMs: cfg.llm.timeoutMs,
+          // langfuse: 透传身份四元组，UI 上可按 user/session 列过滤
+          traceContext: { teamId: ctx.teamId, userId: ctx.userId, agentId: ctx.agentId, sessionId: ctx.sessionId },
+        });
+
+        const memories = groupRecords.map((r) => ({
+          content: r.content,
+          created_at: r.created_at,
+          id: r.id,
+        }));
+
+        const preCheckpoint = new CheckpointManager(groupDataDir, logger, groupStorage, checkpointLock);
+        const preState = await preCheckpoint.read();
+        const preScenesProcessed = preState.scenes_processed;
+        const preTotalProcessed = preState.total_processed;
+
+        const l2StartMs = Date.now();
+        const resolvedL2Prompt = promptFor(ctx);
+        const extractResult = await extractor.extract(memories);
+
+        // An LLM failure is not "nothing to do": the chunk is held below and the
+        // records stay eligible. (It used to be skipped silently and the run was
+        // booked as "L2 skipped (no new data)" — no retry, no alert.)
+        if (!extractResult.success) {
+          anyFailed = true;
+          if (extractResult.failure) failures.push(extractResult.failure);
+          logger.warn(
+            `${TAG} [L2] extraction FAILED for scope ${groupScope} (chunk ${chunkNo}, ${memories.length} record(s)): ` +
+            `${extractResult.error ?? "unknown error"} — chunk will be held`,
+          );
+          continue;
+        }
+        // K1 (2026-11-29 review): "the runner returned" is not "the scene files
+        // changed". A model that answers in plain text instead of calling tools
+        // used to be consumed as a successful extraction — the L2 cursor advanced
+        // and the input records were never looked at again. "No file changed"
+        // holds the chunk like a failure; after noChangeMaxHolds such rounds the
+        // model is taken at its word and the chunk is abandoned (l2-chunk-policy).
+        if (extractResult.emptyExtraction || extractResult.noFileChanges) {
+          anyNoChange = true;
+          logger.warn(
+            `${TAG} [L2] Extraction produced no file changes for ${extractResult.memoriesProcessed} record(s) ` +
+            `in scope ${groupScope} (chunk ${chunkNo}, emptyExtraction=${extractResult.emptyExtraction === true}) — chunk will be held`,
+          );
+          continue;
+        }
+
+        //⚠️ 这里**不能**用 `checkpoint.write({...postState})`：
+        //
+        // postState 是跨越了整个 L2 LLM 抽取（数秒~数十秒）的旧快照，而write()
+        // 是「整对象覆盖 + 只有进程内锁」。用它写回会把这期间其他节点合法推进的
+        // runner_states / pipeline_states 全部抹掉（L1 游标丢失 → 重复抽取）。
+        //
+        // 正确做法：走 repairMonotonicCounters()，在分布式锁保护的临界区内重读，
+        // 只对这两个标量做单调取大，绝不触碰其他字段。
+        const checkpoint = new CheckpointManager(groupDataDir, logger, groupStorage, checkpointLock);
+        const repaired = await checkpoint.repairMonotonicCounters({
+          scenes_processed: preScenesProcessed,
+          total_processed: preTotalProcessed,
+        });
+        if (repaired) {
+          logger.warn(
+            `${TAG} [L2] ⚠️ Checkpoint counter regression detected and repaired ` +
+            `(scenes_processed >= ${preScenesProcessed}, total_processed >= ${preTotalProcessed})`,
+          );
+        }
+
+        const l2FinishedAt = Date.now();
+        const l2PromptRef = buildPromptGenerationRef(resolvedL2Prompt, "l2");
+        let changedProfiles = (await listLocalProfiles(groupDataDir, groupStorage, groupProfileOptions))
+          .filter((profile) => groupBaseline.get(profile.id)?.contentMd5 !== profile.contentMd5 || !groupBaseline.has(profile.id));
+        if (supportsProfileSyncWrite(vectorStore)) {
+          changedProfiles = (await syncLocalProfilesToStore(
+            groupDataDir, vectorStore, groupBaseline, logger, groupStorage, groupProfileOptions,
+          )) ?? changedProfiles;
+        }
+        if (changedProfiles.length === 0) {
+          logger.debug?.(`${TAG} [L2] No changed Scene profiles, skipping generation provenance`);
+          await checkpoint.incrementScenesProcessed();
+          await checkpoint.incrementMemoriesSincePersona(extractResult.memoriesProcessed);
+          continue;
+        }
+        const l2Identity = buildGenerationLogIdentity("l2", l2FinishedAt, changedProfiles[0]?.id);
+        const l2Provenance = buildGenerationProvenance(l2Identity, l2PromptRef);
+        const rootStorage = storage ?? new StorageAdapter(new LocalStorageBackend(pluginDataDir));
+        const l2Log: MemoryGenerationLog = {
+          schema_version: 1,
+          log_id: l2Identity.logId,
+          generation_id: l2Identity.generationId,
+          instance_id: instanceId ?? "standalone",
           layer: "l2",
-        })),
-        maxScenes: cfg.persona.maxScenes,
-        sceneBackupCount: cfg.persona.sceneBackupCount,
-        logger,
-        instanceId,
-        llmRunner,
-        storage: groupStorage,
-        // 2026-11-29 补救实测：不传时 SceneExtractor 用自带的 300_000 缺省，把
-        // 配置的 llm.timeoutMs 整轮预算顶掉——128 条记录的工具轮 seq1 154s +
-        // seq2 在 ~300s 处被掐断，批次永远跑不完（每轮白跑、游标扣住）。
-        // 继承 memory.llm.timeoutMs（gateway 侧由顶层 llm 块 splice 进来）。
-        timeoutMs: cfg.llm.timeoutMs,
-        // langfuse: 透传身份四元组，UI 上可按 user/session 列过滤
-        traceContext: { teamId: ctx.teamId, userId: ctx.userId, agentId: ctx.agentId, sessionId: ctx.sessionId },
-      });
-
-      const memories = groupRecords.map((r) => ({
-        content: r.content,
-        created_at: r.created_at,
-        id: r.id,
-      }));
-
-      const preCheckpoint = new CheckpointManager(groupDataDir, logger, groupStorage, checkpointLock);
-      const preState = await preCheckpoint.read();
-      const preScenesProcessed = preState.scenes_processed;
-      const preTotalProcessed = preState.total_processed;
-
-      const l2StartMs = Date.now();
-      const resolvedL2Prompt = l2Prompts.get(memoryPromptResolveKey({
-        teamId: ctx.teamId,
-        agentId: ctx.agentId,
-        layer: "l2",
-      }));
-      const extractResult = await extractor.extract(memories);
-      if (!(extractResult.success && extractResult.memoriesProcessed > 0)) continue;
-      // K1 (2026-11-29 review): "the runner returned" is not "the scene files
-      // changed". A model that answers in plain text instead of calling tools
-      // used to be consumed as a successful extraction — the L2 cursor advanced
-      // and the input records were never looked at again. Treat "no file
-      // changed" exactly like the empty-store case: do not advance, the records
-      // stay eligible for the next L2 run.
-      if (extractResult.emptyExtraction || extractResult.noFileChanges) {
-        anyEmptyExtraction = true;
-        logger.warn(
-          `${TAG} [L2] Extraction produced no file changes for ${extractResult.memoriesProcessed} record(s) ` +
-          `(emptyExtraction=${extractResult.emptyExtraction === true}) — L2 cursor NOT advanced, records stay eligible`,
-        );
-        continue;
-      }
-
-      //⚠️ 这里**不能**用 `checkpoint.write({...postState})`：
-      //
-      // postState 是跨越了整个 L2 LLM 抽取（数秒~数十秒）的旧快照，而write()
-      // 是「整对象覆盖 + 只有进程内锁」。用它写回会把这期间其他节点合法推进的
-      // runner_states / pipeline_states 全部抹掉（L1 游标丢失 → 重复抽取）。
-      //
-      // 正确做法：走 repairMonotonicCounters()，在分布式锁保护的临界区内重读，
-      // 只对这两个标量做单调取大，绝不触碰其他字段。
-      const checkpoint = new CheckpointManager(groupDataDir, logger, groupStorage, checkpointLock);
-      const repaired = await checkpoint.repairMonotonicCounters({
-        scenes_processed: preScenesProcessed,
-        total_processed: preTotalProcessed,
-      });
-      if (repaired) {
-        logger.warn(
-          `${TAG} [L2] ⚠️ Checkpoint counter regression detected and repaired ` +
-          `(scenes_processed >= ${preScenesProcessed}, total_processed >= ${preTotalProcessed})`,
-        );
-      }
-
-      const l2FinishedAt = Date.now();
-      const l2PromptRef = buildPromptGenerationRef(resolvedL2Prompt, "l2");
-      let changedProfiles = (await listLocalProfiles(groupDataDir, groupStorage, groupProfileOptions))
-        .filter((profile) => groupBaseline.get(profile.id)?.contentMd5 !== profile.contentMd5 || !groupBaseline.has(profile.id));
-      if (vectorStore && supportsProfileSyncWrite(vectorStore)) {
-        changedProfiles = (await syncLocalProfilesToStore(
-          groupDataDir, vectorStore, groupBaseline, logger, groupStorage, groupProfileOptions,
-        )) ?? changedProfiles;
-      }
-      if (changedProfiles.length === 0) {
-        logger.debug?.(`${TAG} [L2] No changed Scene profiles, skipping generation provenance`);
+          status: "succeeded",
+          team_id: ctx.teamId,
+          agent_id: ctx.agentId,
+          user_id: ctx.userId,
+          session_id: ctx.sessionId,
+          task_id: ctx.taskId,
+          prompt: l2PromptRef,
+          anchor_memory_id: changedProfiles[0]?.id,
+          input_refs: groupRecords.map((record) => ({ layer: "l1", record_id: record.id })),
+          output_refs: changedProfiles.map((profile) => ({ layer: "l2", record_id: profile.id })),
+          model: cfg.persona.model,
+          prompt_mode: cfg.persona.promptMode,
+          started_at_ms: l2StartMs,
+          finished_at_ms: l2FinishedAt,
+          latency_ms: l2FinishedAt - l2StartMs,
+        };
+        const l2LogStore = new MemoryGenerationLogStore(rootStorage, instanceId ?? "standalone");
+        await writeGenerationProvenanceBestEffort({
+          layer: "l2",
+          logger,
+          writeLog: () => l2LogStore.write(l2Log, l2Identity.key),
+          writeRefs: vectorStore.upsertMemoryGenerationRefs && changedProfiles.length > 0
+            ? () => vectorStore.upsertMemoryGenerationRefs!(changedProfiles.map((profile) => ({
+                generation_ref_id: buildMemoryGenerationRefId("l2", profile.id),
+                layer: "l2" as const,
+                memory_id: profile.id,
+                ...l2Provenance,
+                created_at_ms: l2FinishedAt,
+              })))
+            : undefined,
+        });
         await checkpoint.incrementScenesProcessed();
         await checkpoint.incrementMemoriesSincePersona(extractResult.memoriesProcessed);
-        processedTotal += extractResult.memoriesProcessed;
-        continue;
       }
-      const l2Identity = buildGenerationLogIdentity("l2", l2FinishedAt, changedProfiles[0]?.id);
-      const l2Provenance = buildGenerationProvenance(l2Identity, l2PromptRef);
-      const rootStorage = storage ?? new StorageAdapter(new LocalStorageBackend(pluginDataDir));
-      const l2Log: MemoryGenerationLog = {
-        schema_version: 1,
-        log_id: l2Identity.logId,
-        generation_id: l2Identity.generationId,
-        instance_id: instanceId ?? "standalone",
-        layer: "l2",
-        status: "succeeded",
-        team_id: ctx.teamId,
-        agent_id: ctx.agentId,
-        user_id: ctx.userId,
-        session_id: ctx.sessionId,
-        task_id: ctx.taskId,
-        prompt: l2PromptRef,
-        anchor_memory_id: changedProfiles[0]?.id,
-        input_refs: groupRecords.map((record) => ({ layer: "l1", record_id: record.id })),
-        output_refs: changedProfiles.map((profile) => ({ layer: "l2", record_id: profile.id })),
-        model: cfg.persona.model,
-        prompt_mode: cfg.persona.promptMode,
-        started_at_ms: l2StartMs,
-        finished_at_ms: l2FinishedAt,
-        latency_ms: l2FinishedAt - l2StartMs,
-      };
-      const l2LogStore = new MemoryGenerationLogStore(rootStorage, instanceId ?? "standalone");
-      await writeGenerationProvenanceBestEffort({
-        layer: "l2",
-        logger,
-        writeLog: () => l2LogStore.write(l2Log, l2Identity.key),
-        writeRefs: vectorStore?.upsertMemoryGenerationRefs && changedProfiles.length > 0
-          ? () => vectorStore.upsertMemoryGenerationRefs!(changedProfiles.map((profile) => ({
-              generation_ref_id: buildMemoryGenerationRefId("l2", profile.id),
-              layer: "l2" as const,
-              memory_id: profile.id,
-              ...l2Provenance,
-              created_at_ms: l2FinishedAt,
-            })))
-          : undefined,
-      });
-      await checkpoint.incrementScenesProcessed();
-      await checkpoint.incrementMemoriesSincePersona(extractResult.memoriesProcessed);
-      processedTotal += extractResult.memoriesProcessed;
+
+      // ── Chunk outcome ──
+      if (anyFailed || anyNoChange) {
+        // The chunk is held: every group of it is re-run on retry. A chunk
+        // normally holds one scope; the odd two-scope chunk costs one redundant
+        // extraction of the scope that succeeded.
+        const kind: "llm_error" | "no_change" = anyFailed ? "llm_error" : "no_change";
+        const retryable = failures.length === 0 || failures.some((f) => f.retryable);
+        const kinds = Array.from(new Set(failures.map((f) => f.kind))).join(",") || (anyFailed ? "unclassified" : "n/a");
+        const cap = kind === "no_change" ? L2_HOLD_POLICY.noChangeMaxHolds : L2_HOLD_POLICY.maxHolds;
+        // A poison request (content filter / context length) is given up on
+        // before it ever counts as a hold: retrying cannot help.
+        const holdCount = kind === "llm_error" && !retryable ? 0 : await cursorStore.hold(sessionKey, chunkStartCursor);
+        const abandon = l2AbandonReason(holdCount, kind, retryable);
+
+        if (abandon) {
+          // Explicit give-up: book the chunk like a consumed one (which also
+          // ends the hold streak). The records stay in the L1 store and remain
+          // recallable — they are only never distilled into scenes.
+          await cursorStore.advance(sessionKey, chunkEndCursor);
+          await hooks?.onCursorAdvanced?.(chunkEndCursor);
+          consumed += chunk.length;
+          logger.error(
+            `${TAG} [L2] chunk ABANDONED for session ${sessionKey} (${abandon}; ${kind}, kinds=${kinds}, ` +
+            `held=${holdCount}/${cap}, records=${chunk.length}): cursor advanced to ${chunkEndCursor} — the L1 records ` +
+            `of this chunk are NOT distilled into scenes ` +
+            `(roll back pipeline_states.${sessionKey}.last_extraction_updated_time to "${chunkStartCursor}" and re-trigger L2 to redo them)`,
+          );
+          if (instanceId) {
+            report("l2_chunk_abandoned", {
+              sessionKey,
+              chunk: chunkNo,
+              reason: abandon,
+              kind,
+              records: chunk.length,
+              heldRounds: holdCount,
+              failureKinds: kinds,
+              cursor: chunkEndCursor,
+            });
+          }
+          return {
+            latestCursor: chunkEndCursor, hasMore: consumed < records.length,
+            processed: consumed, abandoned: true, abandonReason: abandon, holdCount,
+          };
+        }
+
+        const retryDelayMs = l2HoldRetryDelayMs(holdCount);
+        logger.warn(
+          `${TAG} [L2] chunk HELD for session ${sessionKey}: chunk ${chunkNo}, ${kind}${anyFailed ? ` (kinds=${kinds})` : ""}, ` +
+          `chunkStart=${chunkStartCursor || "(start)"} hold=${holdCount}/${cap}: L2 cursor NOT advanced past this chunk — ` +
+          `${consumed} record(s) consumed this run, retry in ${Math.round(retryDelayMs / 1000)}s`,
+        );
+        // Never together with hasMore: no drain on top of a failure.
+        return {
+          latestCursor: latestCursor !== cursor ? latestCursor : undefined,
+          held: true, holdCount, heldRetryDelayMs: retryDelayMs, processed: consumed,
+        };
+      }
+
+      // Chunk consumed: book it durably first — a booking that does not persist
+      // rejects the run — and only then let the caller mirror it.
+      await cursorStore.advance(sessionKey, chunkEndCursor);
+      await hooks?.onCursorAdvanced?.(chunkEndCursor);
+      latestCursor = chunkEndCursor;
+      consumed += chunk.length;
     }
 
-    if (processedTotal > 0) {
-      const latestCursor = records.reduce((latest, r) => r.updatedAt > latest ? r.updatedAt : latest, "");
-      // Record-timestamp cursor (2026-11-29 L2 chunking): booked durably here so
-      // the service-mode worker stops reading the wall-clock l2_last_extraction_time
-      // as "everything older is consumed". The mirror hook fires only after the
-      // durable write.
-      await cursorStore.advance(sessionKey, latestCursor);
-      await hooks?.onCursorAdvanced?.(latestCursor);
-      logger.debug?.(`${TAG} [L2] Extraction complete: processed=${processedTotal}, latestCursor=${latestCursor}`);
-      return { latestCursor: latestCursor || undefined };
-    }
-    if (anyEmptyExtraction) return { skipped: true };
+    return { latestCursor, hasMore: false, processed: consumed };
   };
 }
 
@@ -1263,6 +1370,7 @@ export function createPipelineManager(
         minIntervalSeconds: cfg.pipeline.l2MinIntervalSeconds,
         maxIntervalSeconds: cfg.pipeline.l2MaxIntervalSeconds,
         sessionActiveWindowHours: cfg.pipeline.sessionActiveWindowHours,
+        drainDelaySeconds: cfg.pipeline.l2DrainDelaySeconds,
       },
     },
     logger,

@@ -34,6 +34,7 @@ import type { StorageAdapter } from "../storage/adapter.js";
 import { StoragePaths } from "../storage/types.js";
 import type { ResolvedMemoryPrompt } from "../memory-prompt/types.js";
 import { composeMemorySystemPrompt } from "../memory-prompt/composer.js";
+import { classifyLlmFailure, type LlmFailureInfo } from "../llm-failure.js";
 
 const TAG = "[memory-tdai] [extractor]";
 
@@ -43,6 +44,12 @@ export interface ExtractionResult {
   memoriesProcessed: number;
   success: boolean;
   error?: string;
+  /**
+   * Classification of the LLM failure behind `success: false` (rate limit,
+   * timeout, poison request…). The L2 runner decides hold vs. abandon from it —
+   * the same contract extractL1Memories gives the L1 cursor guard.
+   */
+  failure?: LlmFailureInfo;
   /** True if LLM ran but produced no file changes (scene_index unchanged). */
   emptyExtraction?: boolean;
   /**
@@ -301,7 +308,7 @@ export class SceneExtractor {
         }
       }
 
-      return { memoriesProcessed: 0, success: false, error: errMsg };
+      return { memoriesProcessed: 0, success: false, error: errMsg, failure: classifyLlmFailure(err) };
     }
 
     // Phase 5: Subsequent processing — safe cleanup of soft-deleted files
