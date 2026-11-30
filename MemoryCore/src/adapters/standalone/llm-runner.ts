@@ -144,9 +144,15 @@ export interface StandaloneLLMConfig {
 // Sandboxed tool execution helpers
 // ============================
 
-function resolveSandboxedPath(workspaceDir: string, relativePath: string): string | null {
-  const resolved = path.resolve(workspaceDir, relativePath);
-  if (!resolved.startsWith(path.resolve(workspaceDir))) {
+export function resolveSandboxedPath(workspaceDir: string, relativePath: string): string | null {
+  const root = path.resolve(workspaceDir);
+  const resolved = path.resolve(root, relativePath);
+  // Boundary must include the trailing separator: a plain prefix check admits
+  // sibling directories sharing the root's name as a prefix
+  // (`../scene_blocks_x/f.md` resolved to `<parent>/scene_blocks_x/f.md`,
+  // which starts with `<parent>/scene_blocks`). The workspace dir itself stays
+  // allowed — reads on it fail with EISDIR, which is fs behavior, not escape.
+  if (resolved !== root && !resolved.startsWith(root + path.sep)) {
     return null;
   }
   return resolved;
