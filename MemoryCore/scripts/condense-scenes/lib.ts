@@ -4,7 +4,7 @@
  *
  * The pipeline's Phase 5c caps scene bodies from now on (persona.sceneMaxChars),
  * at most 3 per extraction run. The files that had already outgrown the limit
- * before that — live had four, the largest 46k characters — are handled here in
+ * before that — live had four, the largest 42.8k characters — are handled here in
  * one go, using the same condensation module the pipeline uses.
  *
  * Modes:

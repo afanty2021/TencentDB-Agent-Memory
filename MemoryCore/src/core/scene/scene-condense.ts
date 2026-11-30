@@ -8,7 +8,7 @@
  * META header kept byte-for-byte.
  *
  * Why: the prompt asks for ≤1500 characters per block, but live blocks had
- * grown to 46k. One `read` of that file added 43k context tokens to the L2 tool
+ * grown to 42.8k. One `read` of that file added 43k context tokens to the L2 tool
  * loop and the whole-file `write` back could not finish — the extraction never
  * completed. Condensation is a deterministic ceiling behind the prompt.
  *

@@ -979,7 +979,7 @@ export function createL2Runner(opts: {
           traceContext: { teamId: ctx.teamId, userId: ctx.userId, agentId: ctx.agentId, sessionId: ctx.sessionId },
           // 场景体积治理（2026-11-29 L2 chunking D6）：抽取成功后，正文超过
           // sceneMaxChars 的场景文件由一次纯文本 LLM 调用压缩（每轮最多 3 个）。
-          // live 曾长到 46k 字符：一次 read = +43k 上下文 tokens，整文件回写跑不完。
+          // live 曾长到 4.3 万字符：一次 read = +43k 上下文 tokens，整文件回写跑不完。
           sceneMaxChars: cfg.persona.sceneMaxChars,
           sceneCondenseTargetChars: cfg.persona.sceneCondenseTargetChars,
         });

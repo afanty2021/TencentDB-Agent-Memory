@@ -67,7 +67,7 @@ export interface PersonaConfig {
    * Scene size governance (2026-11-29 L2 chunking): a scene block whose body
    * (minus META) exceeds this many characters is condensed by one text-only LLM
    * call after extraction. 0 disables. Default 6000 — normal blocks are
-   * 1.6k–3k characters; live had grown to 46k (one `read` = +43k context tokens,
+   * 1.6k–3k characters; live had grown to 42.8k (one `read` = +43k context tokens,
    * a whole-file rewrite could not finish).
    */
   sceneMaxChars: number;

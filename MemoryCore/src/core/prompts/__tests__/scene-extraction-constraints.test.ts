@@ -1,7 +1,7 @@
 /**
  * L2 场景抽取 prompt 的体积约束钉（2026-11-29 L2 分块，D6）。
  *
- * live 实况：模型 read 了 46k 字符的场景文件（+43k tokens），随后整体 write 回写
+ * live 实况：模型 read 了 4.3 万字符的场景文件（+43k tokens），随后整体 write 回写
  * 撞输出上限 / 被上游 ~300s 掐断——128 条 L1 四次尝试零消费。prompt 此前还
  * 「建议 read + write 整体重写」大文件。契约（code / chat 两个变体都要）：
  *   - 更新已有文件必须 edit；禁止 read 整个文件后 write 整体回写；
