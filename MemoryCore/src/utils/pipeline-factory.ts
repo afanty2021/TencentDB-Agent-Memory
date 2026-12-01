@@ -835,7 +835,12 @@ export function createL2Runner(opts: {
   cursorStore?: L2CursorStore;
 }): L2Runner {
   const { pluginDataDir, cfg, openclawConfig, vectorStore, logger, instanceId, llmRunner, storage, checkpointLock } = opts;
-  const cursorStore: L2CursorStore = opts.cursorStore ?? { advance: async () => {}, hold: async () => 1 };
+  // Fail-safe default when a caller forgets to bind a durable store: hold()
+  // reports a streak past every cap, so a failing chunk is abandoned on its
+  // first hold instead of retried forever (hold() => 1 would never reach one —
+  // 2026-11-30 review Minor). advance() staying a no-op keeps this from eating
+  // data: the cursor just never moves, so the next run re-reads everything.
+  const cursorStore: L2CursorStore = opts.cursorStore ?? { advance: async () => {}, hold: async () => Number.MAX_SAFE_INTEGER };
   let profileBaseline = new Map<string, { version: number; contentMd5: string; createdAtMs: number }>();
 
   type L2Record = { content: string; created_at: string; id: string; updatedAt: string; teamId?: string; userId?: string; agentId?: string; sessionId?: string; taskId?: string };
@@ -1119,7 +1124,10 @@ export function createL2Runner(opts: {
         // normally holds one scope; the odd two-scope chunk costs one redundant
         // extraction of the scope that succeeded.
         const kind: "llm_error" | "no_change" = anyFailed ? "llm_error" : "no_change";
-        const retryable = failures.length === 0 || failures.some((f) => f.retryable);
+        // The chunk is atomic, so one poison scope dooms every retry of it: a
+        // retryable failure next to a non-retryable one must not buy the chunk
+        // 29 more holds (~25h) that cannot succeed (2026-11-30 review Minor).
+        const retryable = failures.length === 0 || failures.every((f) => f.retryable);
         const kinds = Array.from(new Set(failures.map((f) => f.kind))).join(",") || (anyFailed ? "unclassified" : "n/a");
         const cap = kind === "no_change" ? L2_HOLD_POLICY.noChangeMaxHolds : L2_HOLD_POLICY.maxHolds;
         // A poison request (content filter / context length) is given up on

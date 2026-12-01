@@ -944,7 +944,14 @@ export class MemoryPipelineManager {
 
   /**
    * Arm the L2 timer for the maxInterval guarantee after L2 completes.
-   * Sets T = now + l2MaxInterval (unconditional, replaces any pending timer).
+   *
+   * tryAdvanceTo, not scheduleAt (2026-11-30 review, mirrors the service-mode
+   * fix): an L1 completion that lands *while* the L2 task is running arms this
+   * timer at now+delayAfterL1 for records that run never read — chunking made
+   * L2 runs minutes long, so an unconditional renewal would push those records
+   * out to maxInterval. With nothing pending this still arms the backstop.
+   * (The runner-throw backstop call site keeps the same shape: a pending
+   * earlier timer reruns L2 sooner anyway.)
    */
   private armL2MaxInterval(sessionKey: string): void {
     if (this.destroyed) return;
@@ -952,7 +959,7 @@ export class MemoryPipelineManager {
     const timers = this.getOrCreateTimers(sessionKey);
     const fireAt = Date.now() + this.l2MaxIntervalMs;
     timers.l2FollowUp = null;
-    timers.l2Schedule.scheduleAt(fireAt, () => this.onL2TimerFired(sessionKey, "max-interval"));
+    timers.l2Schedule.tryAdvanceTo(fireAt, () => this.onL2TimerFired(sessionKey, "max-interval"));
 
     this.logger?.debug?.(
       `${TAG} [${sessionKey}] L2 maxInterval timer armed: ${Math.round(this.l2MaxIntervalMs / 1000)}s`,

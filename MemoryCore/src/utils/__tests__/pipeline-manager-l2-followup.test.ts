@@ -12,7 +12,10 @@
  *   ④ 退避 timer 不被 L1 事件提前（L1 来新数据对一个失败块没有帮助，只会再烧一次
  *      调用）；drain timer 可以被提前；
  *   ⑤ drain / held-retry 到点即跑，不受「会话已冷」检查约束（那是 maxInterval 的）；
- *   ⑥ 关停 flush：drain timer 照冲，held-retry timer 取消（不在关停时重试失败块）。
+ *   ⑥ 关停 flush：drain timer 照冲，held-retry timer 取消（不在关停时重试失败块）；
+ *   ⑦ maxInterval 续约只提前不推后（2026-11-30 评审）：L2 任务执行期间落进的
+ *      L1 事件排下的更早 timer，不被完成时的续约覆盖成 maxInterval；无 pending
+ *      时照常排 maxInterval 兜底。
  *
  * 假时钟驱动；直接调私有 runL2（public 入口要经 L1 idle → L2Delay 链，与本钉无关）。
  */
@@ -247,5 +250,29 @@ describe("MemoryPipelineManager.runL2 — drain and held-retry scheduling", () =
     expect(mk({}).l2DrainDelayMs).toBe(60_000);
     expect(mk({ drainDelaySeconds: 0 }).l2DrainDelayMs).toBe(60_000);
     expect(mk({ drainDelaySeconds: 5 }).l2DrainDelayMs).toBe(5_000);
+  });
+
+  it("the maxInterval renewal keeps an L1 completion that landed mid-run (only-earlier), and a quiet renewal still arms the backstop", async () => {
+    const runner = vi.fn(async () => ({ latestCursor: C1, processed: 20 }));
+    const h = harness(runner, { drainDelaySeconds: 7, delayAfterL1Seconds: 5, minIntervalSeconds: 0 });
+
+    // Mid-run: an L1 completion arms the ordinary delay-after-L1 follow-up for
+    // records the running L2 task never read.
+    h.t.advanceL2Timer(KEY);
+    expect(timerOf(h).scheduledTime).toBe(START + 5_000);
+
+    // The L2 run then completes: renewing maxInterval must not push those
+    // fresh records out to up-to-an-hour-later.
+    await h.t.runL2(KEY);
+    await settle(h);
+    expect(timerOf(h).scheduledTime).toBe(START + 5_000);
+
+    // The kept timer fires into a normal run, and the quiet renewal after it
+    // arms the plain maxInterval backstop.
+    await vi.advanceTimersByTimeAsync(5_000);
+    await h.t.l2Queue.onIdle();
+    await settle(h);
+    expect(runner).toHaveBeenCalledTimes(2);
+    expect(timerOf(h).scheduledTime).toBe(START + 5_000 + 3_600_000);
   });
 });

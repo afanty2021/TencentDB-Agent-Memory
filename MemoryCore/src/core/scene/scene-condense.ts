@@ -18,7 +18,7 @@
  * given and returns the content to write.
  */
 
-import { parseSceneBlock, formatSceneBlock, hasSceneMeta } from "./scene-format.js";
+import { parseSceneBlock } from "./scene-format.js";
 import { buildSceneCondensationPrompt } from "../prompts/scene-condensation.js";
 import type { LLMRunParams, Logger } from "../types.js";
 
@@ -80,6 +80,23 @@ export type CondenseOutcome =
   | { filename: string; action: "kept"; reason: CondenseRejection; beforeChars: number; afterChars: number }
   | { filename: string; action: "failed"; reason: string; beforeChars: number; afterChars: number };
 
+/**
+ * Byte-for-byte META preservation (2026-11-30 review Minor): the condensed file
+ * keeps `raw` up to the body's first character — the header, every line in it
+ * (including ones the machine never writes) and the separator whitespace — and
+ * replaces only the body. A parse→format round-trip would re-serialize the
+ * header and silently normalize hand-edited files. Returns null when the file
+ * carries no META header (nothing is added).
+ */
+function sceneBodyStartIndex(raw: string): number | null {
+  const startIdx = raw.indexOf("-----META-START-----");
+  const endIdx = raw.indexOf("-----META-END-----");
+  if (startIdx === -1 || endIdx === -1 || endIdx < startIdx) return null;
+  let idx = endIdx + "-----META-END-----".length;
+  while (idx < raw.length && /\s/.test(raw[idx]!)) idx += 1;
+  return idx;
+}
+
 export interface CondenseSceneFileOptions {
   /** Hard body limit (persona.sceneMaxChars). */
   maxChars: number;
@@ -104,6 +121,7 @@ export async function condenseSceneFile(file: SceneFileLike, opts: CondenseScene
   const kept = (reason: CondenseRejection): CondenseOutcome => ({ filename: file.filename, action: "kept", reason, beforeChars, afterChars: beforeChars });
 
   try {
+    const bodyStart = sceneBodyStartIndex(file.raw);
     const { systemPrompt, userPrompt } = buildSceneCondensationPrompt({
       body: block.content,
       summary: block.meta.summary,
@@ -132,8 +150,9 @@ export async function condenseSceneFile(file: SceneFileLike, opts: CondenseScene
       action: "condensed",
       beforeChars,
       afterChars: candidate.length,
-      // A file that never had a META header gets none added.
-      content: hasSceneMeta(file.raw) ? formatSceneBlock(block.meta, candidate) : candidate,
+      // Everything before the body stays byte-for-byte; a file that never had
+      // a META header gets none added.
+      content: bodyStart === null ? candidate : file.raw.slice(0, bodyStart) + candidate,
     };
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);

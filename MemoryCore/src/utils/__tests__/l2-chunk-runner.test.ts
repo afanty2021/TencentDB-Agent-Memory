@@ -397,6 +397,28 @@ describe("createL2Runner — chunk loop", () => {
     expect(extractCalls.map(ids)).toEqual([range(0, 24)]);
     expect(result).toMatchObject({ processed: 25, hasMore: false });
   });
+
+  it("the unbound default cursorStore gives up on a failing chunk at once instead of retrying it forever (2026-11-30 review Minor)", async () => {
+    // The stub's hold() returning 1 forever means the streak never reaches any
+    // cap — a caller that forgot to bind a durable store would retry a poison
+    // chunk every 60s forever, never abandoning. The stub must fail safe.
+    seed(20);
+    extractScript.push(fail);
+    const h = makeRunner(undefined as unknown as L2CursorStore);
+
+    const result = await h.run();
+    expect(result).toMatchObject({ abandoned: true, abandonReason: "hold_cap_exceeded" });
+  });
+
+  it("a mixed failure (one poison scope, one retryable) abandons the chunk at once — retrying cannot get past the poison scope (2026-11-30 review Minor)", async () => {
+    seed(20);
+    for (const i of range(10, 19)) store.records[Number(i.slice(1))] = record(Number(i.slice(1)), { agentId: "a2" });
+    extractScript.push(poison, fail);
+    const { cursorStore } = makeCursorStore();
+
+    const result = await makeRunner(cursorStore).run();
+    expect(result).toMatchObject({ abandoned: true, abandonReason: "non_retryable", processed: 20 });
+  });
 });
 
 describe("createL2Runner — scene size governance wiring (2026-11-29 L2 chunking, D6)", () => {

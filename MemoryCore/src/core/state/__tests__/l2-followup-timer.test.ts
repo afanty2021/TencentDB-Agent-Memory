@@ -11,7 +11,10 @@
  *      l2_hold_until 过后恢复；
  *   ④ armL2MaxInterval 也落 scoped `L2_schedule` member——所有 L2 timer 同一个
  *      member，「只提前不推后」才跨得住（此前它落的是非 scoped 形态，与
- *      advanceL2TimerAfterL1 是两个 member，maxInterval 兜底永远删不掉）。
+ *      advanceL2TimerAfterL1 是两个 member，maxInterval 兜底永远删不掉）；
+ *   ⑤ armL2MaxInterval 的续约本身也只提前不推后（2026-11-30 评审）：L2 任务执行
+ *      期间落进的 L1 事件会在同一 member 上排 now+delayAfterL1——那些记录是该轮
+ *      L2 没读到的，完成时的续约若无条件覆盖成 maxInterval，就把它们押后最长 1 小时。
  */
 import { describe, expect, it } from "vitest";
 import { LocalStateBackend } from "../local-backend.js";
@@ -86,5 +89,26 @@ describe("StatefulPipelineManager.scheduleL2FollowUp", () => {
     expect(Array.from(timers.keys())).toEqual([SCHEDULE]);
     expect(timers.get(SCHEDULE)!.fireAtMs).toBeLessThan(Date.now() + 3_600_000);
     await backend.destroy();
+  });
+
+  it("the maxInterval renewal keeps an L1 completion that landed mid-run (only-earlier), and still arms when quiet", async () => {
+    const { backend, manager, timers } = await make();
+    // Mid-run: an L1 completion arms the ordinary ~90s follow-up for records
+    // the running L2 task never read.
+    await manager.advanceL2TimerAfterL1("sess-1", "default", "t1", "a1");
+    const l1Armed = timers.get(SCHEDULE)!.fireAtMs;
+    expect(l1Armed).toBeLessThan(Date.now() + 200_000);
+
+    // The L2 run then completes normally: renewing maxInterval must not push
+    // those fresh records out to up-to-an-hour-later.
+    await manager.armL2MaxInterval("sess-1", "default", "t1", "a1");
+    expect(timers.get(SCHEDULE)!.fireAtMs).toBe(l1Armed);
+    await backend.destroy();
+
+    // Quiet session (nothing pending): the renewal still arms the backstop.
+    const quiet = await make();
+    await quiet.manager.armL2MaxInterval("sess-1", "default", "t1", "a1");
+    expect(quiet.timers.get(SCHEDULE)!.fireAtMs).toBeGreaterThanOrEqual(Date.now() + 3_590_000);
+    await quiet.backend.destroy();
   });
 });

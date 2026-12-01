@@ -354,6 +354,15 @@ export class StatefulPipelineManager {
    * "only move earlier" holds across them. It used to be the bare
    * `${sessionKey}:L2_schedule` — a second member the others never saw, which
    * left the maxInterval timer armed next to every timer an L1 completion set.
+   *
+   * The renewal itself must also be only-earlier (2026-11-30 review): an L1
+   * completion that lands *while* an L2 task is running arms this member at
+   * now+delayAfterL1 for records that run never read. Chunking made L2 runs
+   * minutes long, so the window is real; an unconditional setTimer here would
+   * push those records out to maxInterval (up to 1h of freshness loss,
+   * self-healing only on the next L1 event). A fired timer deletes its member,
+   * so whatever is pending when the run finishes is a live request — keep it.
+   * With nothing pending this still arms the plain maxInterval backstop.
    */
   async armL2MaxInterval(sessionKey: string, instanceId?: string, teamId?: string, agentId?: string): Promise<void> {
     // teamId/agentId 只进入 timer member 值，不进入 Redis timer ZSET key；Lua 仍是单 key，避免 CROSSSLOT。
@@ -363,7 +372,7 @@ export class StatefulPipelineManager {
       this.logger?.error?.(`${TAG} armL2MaxInterval called without explicit instanceId (session=${sessionKey})`);
       return;
     }
-    await this.stateBackend.setTimer(
+    await this.stateBackend.setTimerIfEarlier(
       effectiveId,
       buildPipelineTimerMember(sessionKey, "L2_schedule", { teamId, agentId }),
       Date.now() + this.l2MaxIntervalMs,

@@ -135,7 +135,7 @@ import type { TimerScanner } from "../services/timer-scanner.js";
 import type { PipelineWorker, PipelineWorkerConfig } from "../services/pipeline-worker.js";
 import type { StatefulPipelineManager } from "../utils/stateful-pipeline-manager.js";
 import type { PipelineLogger } from "../utils/pipeline-factory.js";
-import { parsePipelineTimerMember } from "../core/state/timer-member.js";
+import { buildTimerExpiredTask } from "./timer-task.js";
 
 const TAG = "[tdai-gateway]";
 const VERSION = "0.1.0";
@@ -2056,72 +2056,13 @@ export class TdaiGateway {
       type: backendType,
       local: backendType === "local" ? {
         onTimerExpired: (entry) => {
-          // Parse timer member by prefix: "offload-{type}:{instanceId}:{sessionId}[:{extra}]"
-          // or legacy "session:L2_schedule"
-          const member = entry.member;
-          let taskType: string;
-          let instanceId: string;
-          let sessionId: string;
-          let teamId: string | undefined;
-          let agentId: string | undefined;
-
-          const firstColon = member.indexOf(":");
-          const prefix = firstColon > 0 ? member.slice(0, firstColon) : member;
-
-          if (prefix === "offload-l1" || prefix === "offload-l15" || prefix === "offload-l2") {
-            taskType = prefix;
-            // Format: "offload-{type}:{instanceId}:{sessionId}[:{mmdFile}]"
-            // instanceId is the segment right after the prefix
-            const rest = member.slice(firstColon + 1);
-            const instanceEnd = rest.indexOf(":");
-            if (instanceEnd > 0) {
-              instanceId = rest.slice(0, instanceEnd);
-              sessionId = rest.slice(instanceEnd + 1);
-            } else {
-              instanceId = this.config.instanceId ?? "default";
-              sessionId = rest;
-            }
-            // For offload-l2: strip trailing ":{mmdFile}" from sessionId
-            // (mmdFile is extracted separately from timerMember in the executor)
-            if (prefix === "offload-l2" && sessionId.endsWith(".mmd")) {
-              const lastColon = sessionId.lastIndexOf(":");
-              if (lastColon > 0) {
-                sessionId = sessionId.slice(0, lastColon);
-              }
-            }
-          } else {
-            // Pipeline memory timer. The member may be legacy "sessionId:L1_idle"
-            // or scoped "scope:team:T|agent:A|session:S:L1_idle"; scope is member
-            // data only and does not affect Redis key slotting.
-            const parsed = parsePipelineTimerMember(member);
-            sessionId = parsed.sessionId;
-            taskType = parsed.taskType;
-            teamId = parsed.teamId;
-            agentId = parsed.agentId;
-            instanceId = entry.instanceId ?? this.config.instanceId ?? "default";
-          }
-          const now = Date.now();
-          // Extract targetMmdFile from member for offload-l2 (needed by pipeline-worker lockKey)
-          let targetMmdFile: string | undefined;
-          if (taskType === "offload-l2") {
-            const mmdMatch = member.match(/(\d+-[^:]+\.mmd)$/);
-            if (mmdMatch) targetMmdFile = mmdMatch[1];
-          }
-          const task = {
-            id: `${taskType}-${sessionId}-${now}`,
-            type: taskType as any,
-            instanceId,
-            sessionId,
-            teamId,
-            agentId,
-            priority: 0,
-            createdAt: now,
-            data: { triggeredBy: "timer_scanner", timerMember: member, instanceId, targetMmdFile, teamId, agentId },
-          };
+          // Shape lives in buildTimerExpiredTask (shared with the live-like
+          // test harnesses, 2026-11-30 review Minor) — one builder, no drift.
+          const task = buildTimerExpiredTask(entry, { fallbackInstanceId: this.config.instanceId });
           this.stateBackend!.enqueueTask(task).then(() => {
-            this.logger.info(`[local-timer] Timer fired: ${member} → enqueued ${taskType} task`);
+            this.logger.info(`[local-timer] Timer fired: ${entry.member} → enqueued ${task.type} task`);
           }).catch((err) => {
-            this.logger.error(`[local-timer] Failed to enqueue task for ${member}: ${err instanceof Error ? err.message : String(err)}`);
+            this.logger.error(`[local-timer] Failed to enqueue task for ${entry.member}: ${err instanceof Error ? err.message : String(err)}`);
           });
         },
       } : undefined,

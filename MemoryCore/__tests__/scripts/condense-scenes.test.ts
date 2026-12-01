@@ -24,6 +24,7 @@ import {
   resolveCondenseSettings,
   runCondense,
   scopeDataDir,
+  writeFileAtomic,
 } from "../../scripts/condense-scenes/lib.js";
 import { loadGatewayConfig } from "../../src/gateway/config.js";
 import { readSceneIndex } from "../../src/core/scene/scene-index.js";
@@ -279,6 +280,38 @@ describe("runCondense", () => {
     expect(summary.oversized).toBe(0);
     expect(digestTree(root)).toEqual(before);
   });
+
+  it("--apply sweeps stale .condense-tmp-* residue but leaves a fresh (possibly concurrent) temp alone; --list never deletes", async () => {
+    const root = seedStore();
+    const stalePath = `${scenePath(root, DEFAULT_SCOPE, "big.md")}.condense-tmp-999999`;
+    fs.writeFileSync(stalePath, "residue from a crashed run");
+    const aged = new Date(Date.now() - 2 * 60_000);
+    fs.utimesSync(stalePath, aged, aged);
+    const freshPath = `${scenePath(root, DEFAULT_SCOPE, "small.md")}.condense-tmp-888888`;
+    fs.writeFileSync(freshPath, "a concurrent run may be between write and rename");
+
+    const { llm } = llmSpy(() => "condensed");
+    await runCondense({ mode: "apply", dataDir: root, scope: DEFAULT_SCOPE, maxChars: 6000, targetChars: 2500, maxFiles: 0, llm, logger: SILENT });
+
+    expect(fs.existsSync(stalePath)).toBe(false);
+    expect(fs.existsSync(freshPath)).toBe(true);
+
+    const listRoot = seedStore();
+    const listStale = `${scenePath(listRoot, DEFAULT_SCOPE, "big.md")}.condense-tmp-999999`;
+    fs.writeFileSync(listStale, "stale");
+    fs.utimesSync(listStale, aged, aged);
+    await runCondense({ mode: "list", dataDir: listRoot, scope: DEFAULT_SCOPE, maxChars: 6000, targetChars: 2500, maxFiles: 0, llm, logger: SILENT });
+    expect(fs.existsSync(listStale)).toBe(true);
+  });
+
+  it("writeFileAtomic removes its temp file when the rename fails", async () => {
+    const dir = tmp();
+    // A directory where the file should be: write succeeds, rename cannot.
+    fs.mkdirSync(path.join(dir, "out.md"));
+    await expect(writeFileAtomic(path.join(dir, "out.md"), "body")).rejects.toThrow();
+    // The only entry left is the obstruction itself — no .condense-tmp-* residue.
+    expect(fs.readdirSync(dir)).toEqual(["out.md"]);
+  });
 });
 
 describe("settings precedence", () => {
@@ -407,6 +440,13 @@ describe("CLI entry (subprocess)", () => {
     const result = run(["--apply", "--force"], { TDAI_GATEWAY_CONFIG: "" });
     expect(result.status).toBe(2);
     expect(result.stderr).toContain("unknown argument");
+  });
+
+  it("--list with maxChars 0 refuses instead of reporting 'nothing over the limit' — governance off must not read as a clean scan (2026-11-30 review Minor)", () => {
+    const root = seedStore();
+    const result = run(["--list", "--max-chars", "0", "--data-dir", root], { TDAI_GATEWAY_CONFIG: "" });
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("governance is off");
   });
 
   it("--dry-run against a local mock endpoint rehearses end to end and writes nothing; exit 1 because one file is rejected", async () => {

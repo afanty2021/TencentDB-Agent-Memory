@@ -243,6 +243,11 @@ export async function runCondense(opts: RunCondenseOptions): Promise<CondenseSum
   for (const scope of scopes) {
     const scopeDir = scopeDataDir(opts.dataDir, scope);
     const sceneDir = path.join(scopeDir, "scene_blocks");
+    if (opts.mode === "apply") {
+      // --apply is about to write here: clear crashed-run residue first.
+      // --list / --dry-run guarantee zero directory writes, so they never sweep.
+      await sweepStaleCondenseTemps(sceneDir);
+    }
     const files = (await fs.readdir(sceneDir))
       .filter((name) => name.endsWith(".md"))
       .sort();
@@ -305,10 +310,49 @@ export async function runCondense(opts: RunCondenseOptions): Promise<CondenseSum
   return summary;
 }
 
-async function writeFileAtomic(filePath: string, content: string): Promise<void> {
-  const tmpPath = `${filePath}.condense-tmp-${process.pid}`;
-  await fs.writeFile(tmpPath, content, "utf-8");
-  await fs.rename(tmpPath, filePath);
+const CONDENSE_TMP_MARKER = ".condense-tmp-";
+/**
+ * A live temp exists only for milliseconds (the LLM call happens before the
+ * write, then write→rename is back-to-back), so anything older than this is
+ * residue from a crashed run — swept at the start of an apply run
+ * (2026-11-30 review Minor).
+ */
+const CONDENSE_TMP_STALE_MS = 60_000;
+
+export async function writeFileAtomic(filePath: string, content: string): Promise<void> {
+  const tmpPath = `${filePath}${CONDENSE_TMP_MARKER}${process.pid}`;
+  try {
+    await fs.writeFile(tmpPath, content, "utf-8");
+    await fs.rename(tmpPath, filePath);
+  } catch (err) {
+    // Never leave the temp behind on a failed write or rename.
+    await fs.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}
+
+/** Delete `.condense-tmp-*` leftovers older than the staleness window; returns how many were swept. */
+export async function sweepStaleCondenseTemps(sceneDir: string, now = Date.now()): Promise<number> {
+  let names: string[];
+  try {
+    names = await fs.readdir(sceneDir);
+  } catch {
+    return 0;
+  }
+  let swept = 0;
+  for (const name of names) {
+    if (!name.includes(CONDENSE_TMP_MARKER)) continue;
+    try {
+      const st = await fs.stat(path.join(sceneDir, name));
+      if (now - st.mtimeMs >= CONDENSE_TMP_STALE_MS) {
+        await fs.unlink(path.join(sceneDir, name));
+        swept += 1;
+      }
+    } catch {
+      // Raced away or unstattable — leave it to the next run.
+    }
+  }
+  return swept;
 }
 
 async function exists(target: string): Promise<boolean> {
@@ -370,9 +414,11 @@ export async function main(argv: string[], io: CliIo = {
   if (args.config) io.setEnv("TDAI_GATEWAY_CONFIG", args.config);
   const config = loadGatewayConfig();
   const settings = resolveCondenseSettings(args, config);
-  if (args.mode !== "list" && settings.maxChars <= 0) {
+  if (settings.maxChars <= 0) {
     // Refuse to spend tokens on a run that cannot select anything — an unset
-    // limit is almost always a config mistake (the default is 6000).
+    // limit is almost always a config mistake (the default is 6000). --list is
+    // refused too: "(no scene file over the limit)" would read as a clean scan
+    // when the governance is actually off (2026-11-30 review Minor).
     io.stderr(`condense-scenes: maxChars is ${settings.maxChars} — governance is off, nothing to condense (pass --max-chars)\n`);
     return 2;
   }

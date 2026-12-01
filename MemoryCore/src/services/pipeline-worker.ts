@@ -1261,6 +1261,12 @@ export class PipelineWorker {
       await this.backend.removeTimer(task.instanceId, buildPipelineTimerMember(task.sessionId, "L1_idle", { teamId: tid, agentId: aid }));
       await this.backend.removeTimer(task.instanceId, buildPipelineTimerMember(task.sessionId, "L2_schedule", { teamId: tid, agentId: aid }));
       await this.backend.removeTimer(task.instanceId, buildPipelineTimerMember(task.sessionId, "L2_retry", { teamId: tid, agentId: aid }));
+      // The L2_retry timer died here, so its backoff window is meaningless — a
+      // stale l2_hold_until would keep blocking advanceL2TimerAfterL1 (2026-11-30
+      // review Minor). Same rule as the _l2Skipped branch: nothing is pending.
+      if (task.type === "L2") {
+        await this.backend.updateSessionState(task.instanceId, task.sessionId, { l2_hold_until: 0 }, tid, aid);
+      }
     } catch { /* best effort */ }
 
     obsLogger.error("core.task.dead_letter", {

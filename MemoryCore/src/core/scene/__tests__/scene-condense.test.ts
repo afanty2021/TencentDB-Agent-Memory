@@ -198,4 +198,35 @@ describe("condenseSceneFile", () => {
     const outcome = await condenseSceneFile({ filename: "bare.md", raw: X(9000) }, { maxChars: 6000, targetChars: 2500, llm });
     expect(asCondensed(outcome).content).toBe("short body");
   });
+
+  it("a hand-edited META header survives byte-for-byte: extra fields, multi-line summary, leading-zero heat (2026-11-30 review Minor)", async () => {
+    // parse→format would re-serialize this header and silently normalize it away.
+    const handHeader = [
+      "-----META-START-----",
+      "created: 2026-01-01T00:00:00.000Z",
+      "updated: 2026-02-02T00:00:00.000Z",
+      "summary: first line of a two-line summary",
+      "  continued summary line",
+      "heat: 007",
+      "reviewer: hand-noted",
+      "-----META-END-----",
+    ].join("\n");
+    const raw = `${handHeader}\n\n${X(9000)}`;
+    const { llm } = llmSpy("short");
+
+    const outcome = await condenseSceneFile({ filename: "hand.md", raw }, { maxChars: 6000, targetChars: 2500, llm });
+
+    expect(asCondensed(outcome).content).toBe(`${handHeader}\n\nshort`);
+    expect(parseSceneBlock(asCondensed(outcome).content, "hand.md").meta.heat).toBe(7);
+  });
+
+  it("the separator bytes between header and body are preserved too (CRLF files stay CRLF)", async () => {
+    const header = ["-----META-START-----", "created: c", "updated: u", "summary: s", "heat: 3", "-----META-END-----"].join("\r\n");
+    const raw = `${header}\r\n\r\n${X(9000)}`;
+    const { llm } = llmSpy("short");
+
+    const outcome = await condenseSceneFile({ filename: "crlf.md", raw }, { maxChars: 6000, targetChars: 2500, llm });
+
+    expect(asCondensed(outcome).content).toBe(`${header}\r\n\r\nshort`);
+  });
 });

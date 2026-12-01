@@ -30,8 +30,8 @@ import { TdaiGateway, buildPipelineWorkerHooks } from "../server.js";
 import type { TdaiCore } from "../../core/tdai-core.js";
 import { VectorStore } from "../../core/store/sqlite/memory-store.js";
 import { createStateBackend } from "../../core/state/index.js";
-import { parsePipelineTimerMember } from "../../core/state/timer-member.js";
 import type { TimerEntry } from "../../core/state/types.js";
+import { buildTimerExpiredTask } from "../timer-task.js";
 import { createStatefulPipelineManager } from "../../utils/pipeline-factory.js";
 import { PipelineWorker } from "../../services/pipeline-worker.js";
 import { TracedTaskExecutor } from "../../core/report/traced-task-executor.js";
@@ -268,23 +268,12 @@ async function makeHarness(mockPort: number): Promise<Harness> {
 
   const timerFired: string[] = [];
   let backendRef: Awaited<ReturnType<typeof createStateBackend>> | undefined;
-  // Same shape server.ts gives a fired pipeline timer (triggeredBy=timer_scanner + timerMember).
+  // The same builder server.ts's onTimerExpired uses — a shape change there
+  // propagates here instead of silently drifting (2026-11-30 review Minor).
   const onTimerExpired = (entry: TimerEntry) => {
     timerFired.push(entry.member);
-    const parsed = parsePipelineTimerMember(entry.member);
-    const now = Date.now();
     void backendRef
-      ?.enqueueTask({
-        id: `${parsed.taskType}-${parsed.sessionId}-${now}`,
-        type: parsed.taskType,
-        instanceId: entry.instanceId ?? "default",
-        sessionId: parsed.sessionId,
-        teamId: parsed.teamId,
-        agentId: parsed.agentId,
-        priority: 0,
-        createdAt: now,
-        data: { triggeredBy: "timer_scanner", timerMember: entry.member, instanceId: entry.instanceId, teamId: parsed.teamId, agentId: parsed.agentId },
-      })
+      ?.enqueueTask(buildTimerExpiredTask(entry, { fallbackInstanceId: "default" }))
       .catch(() => {});
   };
   const backend = await createStateBackend({ type: "local", local: { onTimerExpired } });

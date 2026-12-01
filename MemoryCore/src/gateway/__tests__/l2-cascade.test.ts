@@ -159,4 +159,34 @@ describe("PipelineWorker.cascadeSchedule — L2 follow-up", () => {
     expect(r.l3).not.toHaveBeenCalled();
     expect(r.state).toMatchObject({ l2_hold_until: 0 });
   });
+
+  it("dead-letter clears a stale l2_hold_until — its retry timer is gone, a stale hold would block advanceL2TimerAfterL1 until it expired", async () => {
+    const backend = new LocalStateBackend();
+    await backend.updateSessionState("default", S, { l2_hold_until: Date.now() + 600_000 }, "t1", "a1");
+    const executor: TaskExecutor = {
+      executeL1: async () => undefined,
+      executeL2: async () => {
+        throw new Error("retries exhausted downstream");
+      },
+      executeL3: async () => undefined,
+    };
+    const worker = new PipelineWorker(backend, executor, {
+      pollIntervalMs: 5,
+      concurrency: 1,
+      lockTtlMs: 600_000,
+      pendingStaleMs: 900_000,
+      maxRetries: 0,
+      l2DrainDelayMs: 7_000,
+    }, quiet);
+    await worker.start();
+    await backend.enqueueTask({
+      id: `L2-${Date.now()}`, type: "L2", instanceId: "default", sessionId: S, teamId: "t1", agentId: "a1",
+      priority: 1, createdAt: Date.now(), data: { instanceId: "default", teamId: "t1", agentId: "a1" },
+    });
+    await waitFor(() => worker.getMetrics().tasksDeadLettered >= 1, 10_000, "task dead-lettered");
+    const state = await backend.getSessionState("default", S, "t1", "a1");
+    expect(state).toMatchObject({ l2_hold_until: 0 });
+    await worker.stop();
+    await backend.destroy();
+  });
 });
