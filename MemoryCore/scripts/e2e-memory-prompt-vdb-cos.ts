@@ -55,7 +55,12 @@ const COS_ENDPOINT_DOMAIN = process.env.COS_ENDPOINT_DOMAIN?.trim()
   || (COS_BUCKET_URL?.includes(".cos-internal.") ? `cos-internal.${COS_REGION}.tencentcos.cn` : undefined);
 const COS_PATH_PREFIX = (process.env.COS_PATH_PREFIX?.trim() || "memory-prompt-e2e").replace(/^\/+|\/+$/g, "");
 const LLM_BASE_URL = required("TDAI_LLM_BASE_URL");
-const llmAuth = required("ZAI_API_KEY");
+// 2026-12-02 key-name convergence: ZAI_API_KEY is canonical, the deprecated
+// TDAI_LLM_API_KEY still works as a fallback alias (same transition semantics
+// as config.ts). If neither is set, the error names the canonical one.
+const llmAuth = process.env.ZAI_API_KEY?.trim()
+  || process.env.TDAI_LLM_API_KEY?.trim()
+  || required("ZAI_API_KEY");
 const LLM_MODEL = required("TDAI_LLM_MODEL");
 const SKIP_COS_LIFECYCLE = process.env.E2E_SKIP_COS_LIFECYCLE === "1";
 

@@ -222,6 +222,15 @@ describe("llm.apiKey env-name resolution (ZAI_API_KEY canonical)", () => {
     });
   });
 
+  it("treats a whitespace-only ZAI_API_KEY as absent and falls through to the legacy alias", () => {
+    // env() trims and maps "" → undefined, so a docker-compose/.env style empty
+    // assignment (ZAI_API_KEY=) must never shadow the fallback chain.
+    writeConfig(["llm:", '  apiKey: "yaml-key"']);
+    withEnv({ ZAI_API_KEY: "   ", TDAI_LLM_API_KEY: "legacy-env-key" }, () => {
+      expect(loadGatewayConfig().llm.apiKey).toBe("legacy-env-key");
+    });
+  });
+
   it("falls back to the yaml apiKey, ${VAR} interpolation included, when no env name is set", () => {
     writeConfig(["llm:", '  apiKey: "${TDAI_NAIL_YAML_KEY}"', '  model: "primary-model"']);
     withEnv({ ZAI_API_KEY: undefined, TDAI_LLM_API_KEY: undefined, TDAI_NAIL_YAML_KEY: "yaml-interp-key" }, () => {

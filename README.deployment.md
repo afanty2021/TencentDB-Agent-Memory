@@ -331,7 +331,7 @@ memory:
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `ZAI_API_KEY` | (必填) | LLM API Key |
+| `ZAI_API_KEY` | (必填) | LLM API Key（旧名 `TDAI_LLM_API_KEY` 仍兼容，deprecated） |
 | `TDAI_LLM_BASE_URL` | `https://api.openai.com/v1` | LLM API 地址 |
 | `TDAI_LLM_MODEL` | `gpt-4o` | LLM 模型名 |
 | `MEMORY_TENCENTDB_GATEWAY_PORT` | `8420` | Gateway 监听端口 |
@@ -453,7 +453,7 @@ memory:
 | `TDAI_DATA_DIR` | `~/.memory-tencentdb/memory-tdai` | 全部 | 数据目录 |
 | `TDAI_GATEWAY_CONFIG` | (搜索) | 全部 | 配置文件路径 |
 | **LLM** |
-| `ZAI_API_KEY` | `""` | 全部 | LLM API Key |
+| `ZAI_API_KEY` | `""` | 全部 | LLM API Key（旧名 `TDAI_LLM_API_KEY` 仍兼容，deprecated） |
 | `TDAI_LLM_BASE_URL` | `https://api.openai.com/v1` | 全部 | LLM API 地址 |
 | `TDAI_LLM_MODEL` | `gpt-4o` | 全部 | 模型名称 |
 | `TDAI_LLM_MAX_TOKENS` | `4096` | 全部 | 最大输出 token |

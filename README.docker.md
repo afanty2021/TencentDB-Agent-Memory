@@ -166,7 +166,7 @@ memory:                      # 记忆引擎调参
 |---------|----------|--------|------|
 | `TDAI_DEPLOY_MODE` | `deployMode` | `standalone` | 部署模式 |
 | `TDAI_GATEWAY_CONFIG` | — | `/data/config/tdai-gateway.yaml` | 配置文件路径 |
-| `ZAI_API_KEY` | `llm.apiKey` | — | LLM API Key |
+| `ZAI_API_KEY` | `llm.apiKey` | — | LLM API Key（旧名 `TDAI_LLM_API_KEY` 仍兼容，deprecated） |
 | `TDAI_LLM_BASE_URL` | `llm.baseUrl` | `https://api.openai.com/v1` | LLM 地址 |
 | `TDAI_LLM_MODEL` | `llm.model` | `gpt-4o` | 模型名 |
 | `REDIS_HOST` | `redis.host` | `127.0.0.1` | Redis 地址 |

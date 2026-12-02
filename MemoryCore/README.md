@@ -204,7 +204,7 @@ Environment variables override file configuration. Common settings:
 | `TDAI_GATEWAY_API_KEY` | Unset | HTTP Bearer authentication; required for non-loopback binding |
 | `TDAI_CORS_ORIGINS` | Empty | Comma-separated allowed origins |
 | `TDAI_DATA_DIR` | `~/.memory-tencentdb/memory-tdai` | Local data directory |
-| `ZAI_API_KEY` | Empty | LLM API key |
+| `ZAI_API_KEY` | Empty | LLM API key (renamed from `TDAI_LLM_API_KEY` 2026-12-02; the old name still works as a deprecated alias) |
 | `TDAI_LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible API URL |
 | `TDAI_LLM_MODEL` | `gpt-4o` | LLM model |
 | `TDAI_SKILL_ENABLED` | File configuration | Force-enable the Skill module |

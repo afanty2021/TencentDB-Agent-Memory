@@ -181,6 +181,10 @@ async function startGateway(opts: {
     if (value === undefined) continue;
     if (
       key.startsWith("TDAI_") || key.startsWith("MEMORY_TENCENTDB_") || key === "NODE_OPTIONS" ||
+      // The canonical LLM key stopped being TDAI_-prefixed (2026-12-02 rename to
+      // ZAI_API_KEY) — scrub it by exact name or the host's real key reaches every
+      // child and flips shouldSpliceLlm on in no-mock scenarios.
+      key === "ZAI_API_KEY" ||
       // Telemetry must never ship rehearsal/test memory fragments to a real
       // backend just because the executor's shell exports keys (review I3).
       key.startsWith("LANGFUSE_") || key.startsWith("OTEL_")
