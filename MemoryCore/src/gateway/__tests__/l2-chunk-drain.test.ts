@@ -232,7 +232,7 @@ async function makeHarness(mockPort: number): Promise<Harness> {
   const mockUrl = `http://127.0.0.1:${mockPort}/v1`;
   vi.stubEnv("TDAI_LLM_PROVIDER", "openai");
   vi.stubEnv("TDAI_LLM_BASE_URL", mockUrl);
-  vi.stubEnv("TDAI_LLM_API_KEY", "test-key");
+  vi.stubEnv("ZAI_API_KEY", "test-key");
   vi.stubEnv("TDAI_LLM_MODEL", "mock-model");
   vi.stubEnv("TDAI_LLM_FALLBACK_BASE_URL", mockUrl);
   vi.stubEnv("TDAI_LLM_FALLBACK_API_KEY", "test-key");

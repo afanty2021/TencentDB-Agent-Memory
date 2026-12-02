@@ -49,7 +49,7 @@ cp tdai-gateway.service.yaml tdai-gateway.yaml
 ```bash
 docker run -d --name agent-memory \
   -v $(pwd)/tdai-gateway.yaml:/data/config/tdai-gateway.yaml:ro \
-  -e TDAI_LLM_API_KEY=sk-your-key \
+  -e ZAI_API_KEY=sk-your-key \
   -p 8420:8420 \
   tencentdb-agent-memory:latest
 ```
@@ -73,7 +73,7 @@ npx tsx scripts/mock-shark-server.ts &
 # 启动 Memory Service
 docker run -d --name agent-memory \
   -v $(pwd)/tdai-gateway.real.yaml:/data/config/tdai-gateway.yaml:ro \
-  -e TDAI_LLM_API_KEY=sk-your-key \
+  -e ZAI_API_KEY=sk-your-key \
   -p 8420:8420 \
   tencentdb-agent-memory:latest
 ```
@@ -81,7 +81,7 @@ docker run -d --name agent-memory \
 **Docker Compose 一键启动（含 Redis）：**
 
 ```bash
-TDAI_LLM_API_KEY=sk-your-key docker compose -f docker-compose.local.yaml up --build
+ZAI_API_KEY=sk-your-key docker compose -f docker-compose.local.yaml up --build
 ```
 
 ### 4. 验证服务
@@ -133,7 +133,7 @@ server:
 
 llm:                         # LLM API (OpenAI 兼容)
   baseUrl: "https://api.lkeap.cloud.tencent.com/v1"
-  apiKey: "${TDAI_LLM_API_KEY}"
+  apiKey: "${ZAI_API_KEY}"
   model: "deepseek-v3.2"
 
 redis:                       # Redis (service 模式必需)
@@ -166,7 +166,7 @@ memory:                      # 记忆引擎调参
 |---------|----------|--------|------|
 | `TDAI_DEPLOY_MODE` | `deployMode` | `standalone` | 部署模式 |
 | `TDAI_GATEWAY_CONFIG` | — | `/data/config/tdai-gateway.yaml` | 配置文件路径 |
-| `TDAI_LLM_API_KEY` | `llm.apiKey` | — | LLM API Key |
+| `ZAI_API_KEY` | `llm.apiKey` | — | LLM API Key |
 | `TDAI_LLM_BASE_URL` | `llm.baseUrl` | `https://api.openai.com/v1` | LLM 地址 |
 | `TDAI_LLM_MODEL` | `llm.model` | `gpt-4o` | 模型名 |
 | `REDIS_HOST` | `redis.host` | `127.0.0.1` | Redis 地址 |
@@ -184,7 +184,7 @@ memory:                      # 记忆引擎调参
 本仓库当前未提交可直接应用的 Kubernetes manifests；下面列出 K8s/TKE 部署所需的核心配置做法：
 
 1. **ConfigMap** 挂载 `tdai-gateway.yaml` 到 `/app/config/`
-2. **Secret** 通过环境变量注入 `TDAI_LLM_API_KEY` + `REDIS_PASSWORD`
+2. **Secret** 通过环境变量注入 `ZAI_API_KEY` + `REDIS_PASSWORD`
 3. **Deployment** 设置 `TDAI_GATEWAY_CONFIG=/data/config/tdai-gateway.yaml`
 
 ```yaml
@@ -192,11 +192,11 @@ memory:                      # 记忆引擎调参
 env:
   - name: TDAI_GATEWAY_CONFIG
     value: /data/config/tdai-gateway.yaml
-  - name: TDAI_LLM_API_KEY
+  - name: ZAI_API_KEY
     valueFrom:
       secretKeyRef:
         name: tdai-memory-secrets
-        key: TDAI_LLM_API_KEY
+        key: ZAI_API_KEY
 volumeMounts:
   - name: config-volume
     mountPath: /app/config

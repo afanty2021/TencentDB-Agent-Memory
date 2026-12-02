@@ -8,9 +8,10 @@
 #   - 共享 DB:     {baseDir}/vectors.db
 #
 # 启动：
-#   export TDAI_LLM_API_KEY="sk-..."                      # 必填（密钥只走 env，不进仓）
+#   export ZAI_API_KEY="sk-..."                           # 必填（与 Hermes .env 同名同值；密钥只走 env，不进仓）
 #   export TDAI_LLM_FALLBACK_API_KEY="..."                # 配了 llm.fallback 时必填
 #   node --import tsx src/gateway/server.ts
+#   旧名 TDAI_LLM_API_KEY 仍被代码兼容（deprecated 别名），但不要再配——2026-12-02 收敛。
 #
 # 端点口径（2026-11-28 校正）：baseUrl / model 以本 yaml 为唯一口径。env 覆盖
 # （TDAI_LLM_BASE_URL / TDAI_LLM_MODEL，回落对应 TDAI_LLM_FALLBACK_BASE_URL /
@@ -44,7 +45,9 @@ data:
 # ~/.hermes/.env 注销冗余覆盖——本 yaml 为唯一口径（密钥仍走 env，不进仓）。
 llm:
   baseUrl: "https://open.bigmodel.cn/api/coding/paas/v4"
-  apiKey: "${TDAI_LLM_API_KEY}"
+  # 钥名 2026-12-02 收敛：ZAI_API_KEY 与 Hermes .env 同名同值（TDAI_LLM_API_KEY 为
+  # deprecated 别名，代码仍兼容；env 恒压 yaml——yaml 这行只在 env 缺席时兜底）。
+  apiKey: "${ZAI_API_KEY}"
   model: "glm-5.3-flash"
   maxTokens: 32000
   # 单次 run 全程预算（runner 内部多步工具轮共享）：128 条记录的 L2 重抽实测
@@ -131,7 +134,7 @@ memory:
     # 开启向量搜索示例:
     # provider: "openai"
     # baseUrl: "https://api.openai.com/v1"
-    # apiKey: "${TDAI_LLM_API_KEY}"
+    # apiKey: "${ZAI_API_KEY}"
     # model: "text-embedding-3-small"
     # dimensions: 1536
 

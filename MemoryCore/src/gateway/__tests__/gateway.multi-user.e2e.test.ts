@@ -830,7 +830,7 @@ describeRealGateway("gateway multi-user e2e (real subprocess + HTTP)", () => {
       ownerUserIds: ["ops-admin"],
       extraEnv: {
         TDAI_LLM_BASE_URL: mock.baseUrl,
-        TDAI_LLM_API_KEY: "test-key",
+        ZAI_API_KEY: "test-key",
         TDAI_LLM_MODEL: "mock",
       },
       // Deterministic L1 triggering: warm-up's exponential threshold can be
@@ -1050,7 +1050,7 @@ describeRealGateway("gateway multi-user e2e (real subprocess + HTTP)", () => {
       userPromptMode: "chat",
       extraEnv: {
         TDAI_LLM_BASE_URL: mock.baseUrl,
-        TDAI_LLM_API_KEY: "test-key",
+        ZAI_API_KEY: "test-key",
         TDAI_LLM_MODEL: "mock",
       },
       // The global family stays "code" (the live config): only user-scoped

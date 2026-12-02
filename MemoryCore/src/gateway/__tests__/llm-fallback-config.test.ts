@@ -174,3 +174,58 @@ describe("llm.fallback config loading", () => {
     expect(cfg.llm.fallback && "freeCredit" in cfg.llm.fallback).toBe(false);
   });
 });
+
+/**
+ * llm.apiKey 环境名收敛钉（2026-12-02）：zai 钥与 Hermes 侧同名收敛到
+ * `ZAI_API_KEY`（单一真源，主+lt-tutor 两 .env），`TDAI_LLM_API_KEY` 降为
+ * deprecated 别名仍兼容——残留的旧名副本不至把 LLM 调用打挂。优先级：
+ * ZAI_API_KEY > TDAI_LLM_API_KEY > yaml（含 ${VAR} 插值），env 恒压 yaml 的
+ * 既有语义不变。
+ */
+describe("llm.apiKey env-name resolution (ZAI_API_KEY canonical)", () => {
+  /** Explicit per-test env: stub what must exist, delete what must be absent; always restored. */
+  function withEnv(vars: Record<string, string | undefined>, fn: () => void): void {
+    const saved: Record<string, string | undefined> = {};
+    for (const [key, value] of Object.entries(vars)) {
+      saved[key] = process.env[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    try {
+      fn();
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  }
+
+  it("prefers ZAI_API_KEY over the yaml apiKey", () => {
+    writeConfig(["llm:", '  apiKey: "yaml-key"', '  model: "primary-model"']);
+    withEnv({ ZAI_API_KEY: "zai-env-key", TDAI_LLM_API_KEY: undefined }, () => {
+      expect(loadGatewayConfig().llm.apiKey).toBe("zai-env-key");
+    });
+  });
+
+  it("ZAI_API_KEY wins over the deprecated TDAI_LLM_API_KEY alias", () => {
+    writeConfig(["llm:", '  apiKey: "yaml-key"']);
+    withEnv({ ZAI_API_KEY: "zai-env-key", TDAI_LLM_API_KEY: "legacy-env-key" }, () => {
+      expect(loadGatewayConfig().llm.apiKey).toBe("zai-env-key");
+    });
+  });
+
+  it("still honors the deprecated TDAI_LLM_API_KEY alias when ZAI_API_KEY is absent", () => {
+    writeConfig(["llm:", '  apiKey: "yaml-key"']);
+    withEnv({ ZAI_API_KEY: undefined, TDAI_LLM_API_KEY: "legacy-env-key" }, () => {
+      expect(loadGatewayConfig().llm.apiKey).toBe("legacy-env-key");
+    });
+  });
+
+  it("falls back to the yaml apiKey, ${VAR} interpolation included, when no env name is set", () => {
+    writeConfig(["llm:", '  apiKey: "${TDAI_NAIL_YAML_KEY}"', '  model: "primary-model"']);
+    withEnv({ ZAI_API_KEY: undefined, TDAI_LLM_API_KEY: undefined, TDAI_NAIL_YAML_KEY: "yaml-interp-key" }, () => {
+      expect(loadGatewayConfig().llm.apiKey).toBe("yaml-interp-key");
+    });
+  });
+});

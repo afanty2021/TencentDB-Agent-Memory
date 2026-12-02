@@ -18,7 +18,7 @@ data:
 # ── LLM (必填) ──
 llm:
   baseUrl: "https://api.openai.com/v1"
-  apiKey: "${TDAI_LLM_API_KEY}"    # 通过环境变量注入
+  apiKey: "${ZAI_API_KEY}"    # 通过环境变量注入
   model: "gpt-4o"
   maxTokens: 4096
   timeoutMs: 120000
@@ -73,7 +73,7 @@ memory:
     # 开启向量搜索示例:
     # provider: "openai"
     # baseUrl: "https://api.openai.com/v1"
-    # apiKey: "${TDAI_LLM_API_KEY}"
+    # apiKey: "${ZAI_API_KEY}"
     # model: "text-embedding-3-small"
     # dimensions: 1536
 

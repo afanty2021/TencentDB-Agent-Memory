@@ -23,7 +23,7 @@ data:
 # ── LLM (必填，经环境变量注入) ──
 llm:
   baseUrl: "${TDAI_LLM_BASE_URL}"
-  apiKey: "${TDAI_LLM_API_KEY}"
+  apiKey: "${ZAI_API_KEY}"
   model: "${TDAI_LLM_MODEL}"
   maxTokens: 65536
   timeoutMs: 300000

@@ -667,7 +667,11 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
   }
   const llm: StandaloneLLMConfig = {
     baseUrl: env("TDAI_LLM_BASE_URL") ?? str(llmConfig, "baseUrl") ?? "https://api.openai.com/v1",
-    apiKey: env("TDAI_LLM_API_KEY") ?? str(llmConfig, "apiKey") ?? "",
+    // Canonical zai key name = ZAI_API_KEY (same name/value as the Hermes-side
+    // .env copies — one secret, one name). TDAI_LLM_API_KEY stays as a
+    // deprecated alias so a stale copy somewhere still resolves instead of
+    // silently producing an empty key (2026-12-02 name convergence).
+    apiKey: env("ZAI_API_KEY") ?? env("TDAI_LLM_API_KEY") ?? str(llmConfig, "apiKey") ?? "",
     model: env("TDAI_LLM_MODEL") ?? str(llmConfig, "model") ?? "gpt-4o",
     maxTokens: envInt("TDAI_LLM_MAX_TOKENS") ?? num(llmConfig, "maxTokens") ?? 4096,
     timeoutMs: envInt("TDAI_LLM_TIMEOUT_MS") ?? num(llmConfig, "timeoutMs") ?? 120_000,

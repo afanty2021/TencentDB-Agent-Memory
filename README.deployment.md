@@ -29,7 +29,7 @@ cd MemoryCore
 npm install
 
 # 2. 配置 LLM
-export TDAI_LLM_API_KEY="your-api-key"
+export ZAI_API_KEY="your-api-key"
 export TDAI_LLM_BASE_URL="https://api.deepseek.com/v1"
 export TDAI_LLM_MODEL="deepseek-chat"
 
@@ -54,7 +54,7 @@ Gateway 默认监听 `http://127.0.0.1:8420`，数据存储在 `~/.memory-tencen
 
 ```bash
 # 必须 — LLM 配置
-export TDAI_LLM_API_KEY="sk-xxx"
+export ZAI_API_KEY="sk-xxx"
 export TDAI_LLM_BASE_URL="https://api.deepseek.com/v1"   # 默认 https://api.openai.com/v1
 export TDAI_LLM_MODEL="deepseek-chat"                     # 默认 gpt-4o
 export TDAI_LLM_MAX_TOKENS=4096
@@ -81,7 +81,7 @@ data:
 
 llm:
   baseUrl: "https://api.deepseek.com/v1"
-  apiKey: "${TDAI_LLM_API_KEY}"
+  apiKey: "${ZAI_API_KEY}"
   model: "deepseek-chat"
   maxTokens: 4096
   timeoutMs: 120000
@@ -99,7 +99,7 @@ memory:
     enabled: true
     provider: "openai"            # none / openai / deepseek / qclaw
     baseUrl: "${TDAI_LLM_BASE_URL}"
-    apiKey: "${TDAI_LLM_API_KEY}"
+    apiKey: "${ZAI_API_KEY}"
     model: "text-embedding-3-small"
     dimensions: 1536
   bm25:
@@ -119,7 +119,7 @@ memory:
 ```bash
 # 纯 Gateway
 docker run -d \
-  -e TDAI_LLM_API_KEY="sk-xxx" \
+  -e ZAI_API_KEY="sk-xxx" \
   -e TDAI_LLM_BASE_URL="https://api.deepseek.com/v1" \
   -e TDAI_LLM_MODEL="deepseek-chat" \
   -e TDAI_GATEWAY_HOST="0.0.0.0" \
@@ -157,7 +157,7 @@ docker run -d \
 export TDAI_DEPLOY_MODE="service"           # 关键：启用 service 模式
 
 # ── LLM（同 standalone） ──
-export TDAI_LLM_API_KEY="sk-xxx"
+export ZAI_API_KEY="sk-xxx"
 export TDAI_LLM_BASE_URL="https://api.deepseek.com/v1"
 export TDAI_LLM_MODEL="deepseek-chat"
 
@@ -212,7 +212,7 @@ data:
 
 llm:
   baseUrl: "${TDAI_LLM_BASE_URL}"
-  apiKey: "${TDAI_LLM_API_KEY}"
+  apiKey: "${ZAI_API_KEY}"
   model: "deepseek-chat"
 
 memory:
@@ -331,7 +331,7 @@ memory:
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `TDAI_LLM_API_KEY` | (必填) | LLM API Key |
+| `ZAI_API_KEY` | (必填) | LLM API Key |
 | `TDAI_LLM_BASE_URL` | `https://api.openai.com/v1` | LLM API 地址 |
 | `TDAI_LLM_MODEL` | `gpt-4o` | LLM 模型名 |
 | `MEMORY_TENCENTDB_GATEWAY_PORT` | `8420` | Gateway 监听端口 |
@@ -453,7 +453,7 @@ memory:
 | `TDAI_DATA_DIR` | `~/.memory-tencentdb/memory-tdai` | 全部 | 数据目录 |
 | `TDAI_GATEWAY_CONFIG` | (搜索) | 全部 | 配置文件路径 |
 | **LLM** |
-| `TDAI_LLM_API_KEY` | `""` | 全部 | LLM API Key |
+| `ZAI_API_KEY` | `""` | 全部 | LLM API Key |
 | `TDAI_LLM_BASE_URL` | `https://api.openai.com/v1` | 全部 | LLM API 地址 |
 | `TDAI_LLM_MODEL` | `gpt-4o` | 全部 | 模型名称 |
 | `TDAI_LLM_MAX_TOKENS` | `4096` | 全部 | 最大输出 token |
@@ -491,7 +491,7 @@ memory:
 ### 示例 1：本地开发（最简）
 
 ```bash
-export TDAI_LLM_API_KEY="sk-xxx"
+export ZAI_API_KEY="sk-xxx"
 export TDAI_LLM_BASE_URL="https://api.deepseek.com/v1"
 export TDAI_LLM_MODEL="deepseek-chat"
 npx tsx src/gateway/server.ts
