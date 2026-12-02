@@ -145,10 +145,12 @@ function makeTmpDir(): string {
  * Boot the real gateway server as a subprocess.
  *
  * The environment passed to the child is scrubbed of every `TDAI_*` /
- * `MEMORY_TENCENTDB_*` variable first, so a developer shell (or this
- * machine's production gateway setup) cannot leak config into the test, then
- * the test's own values are injected. `TDAI_GATEWAY_CONFIG` points at an
- * empty JSON file so no machine-level `tdai-gateway.yaml` is picked up.
+ * `MEMORY_TENCENTDB_*` variable and the canonical LLM key `ZAI_API_KEY`
+ * (exact name — it lost its TDAI_ prefix in the 2026-12-02 rename), so a
+ * developer shell (or this machine's production gateway setup) cannot leak
+ * config into the test, then the test's own values are injected.
+ * `TDAI_GATEWAY_CONFIG` points at an empty JSON file so no machine-level
+ * `tdai-gateway.yaml` is picked up.
  */
 async function startGateway(opts: {
   port: number;

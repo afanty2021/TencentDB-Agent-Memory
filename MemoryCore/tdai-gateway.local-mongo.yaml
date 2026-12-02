@@ -21,6 +21,8 @@ data:
   baseDir: /data/tdai-memory
 
 # ── LLM (必填，经环境变量注入) ──
+# 钥名 2026-12-02 收敛：ZAI_API_KEY 与 Hermes .env 同名同值（TDAI_LLM_API_KEY 为 deprecated
+# 别名，仅 gateway config.ts 的 llm.apiKey 走 env 旧名兜底；本 yaml 的 ${} 展开只认 ZAI_API_KEY）。
 llm:
   baseUrl: "${TDAI_LLM_BASE_URL}"
   apiKey: "${ZAI_API_KEY}"

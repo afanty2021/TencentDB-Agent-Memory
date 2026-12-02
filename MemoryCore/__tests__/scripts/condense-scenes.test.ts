@@ -360,6 +360,13 @@ describe("LLM wiring from the gateway config", () => {
       `    sceneCondenseTargetChars: 2500`,
     ].join("\n"));
     vi.stubEnv("TDAI_GATEWAY_CONFIG", yamlPath);
+    // The key name converged with the Hermes .env name (2026-12-02): a host shell that sourced
+    // it would override the yaml's apiKey via env, fail this assertion AND print the real key in
+    // the vitest diff. Pin the yaml as the only key source for this test.
+    vi.stubEnv("ZAI_API_KEY", "");
+    vi.stubEnv("TDAI_LLM_API_KEY", "");
+    vi.stubEnv("TDAI_LLM_BASE_URL", "");
+    vi.stubEnv("TDAI_LLM_MODEL", "");
     try {
       const config = loadGatewayConfig();
       const { llm, model } = buildLlmFromGatewayConfig(config, SILENT);
@@ -387,12 +394,24 @@ describe("LLM wiring from the gateway config", () => {
 describe("CLI entry (subprocess)", () => {
   const script = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../scripts/condense-scenes/condense-scenes.ts");
   const tsx = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../node_modules/.bin/tsx");
+  /** Host env minus the LLM key vars (canonical ZAI_API_KEY + deprecated TDAI_LLM_*): a shell
+   *  exporting them would otherwise ride into the child, override --config, and send the host's
+   *  real key upstream — same leak class the multi-user e2e suite scrubs at its child boundary. */
+  const scrubbedEnv = (): NodeJS.ProcessEnv => {
+    const env: NodeJS.ProcessEnv = {};
+    for (const [key, value] of Object.entries(process.env)) {
+      if (value === undefined) continue;
+      if (key === "ZAI_API_KEY" || key.startsWith("TDAI_LLM_")) continue;
+      env[key] = value;
+    }
+    return env;
+  };
   const run = (args: string[], env: Record<string, string | undefined> = {}) =>
-    spawnSync(tsx, [script, ...args], { encoding: "utf8", env: { ...process.env, ...env }, timeout: 60_000 });
+    spawnSync(tsx, [script, ...args], { encoding: "utf8", env: { ...scrubbedEnv(), ...env }, timeout: 60_000 });
   /** Async variant: the parent's event loop stays free to serve a mock endpoint. */
   const runAsync = (args: string[], env: Record<string, string | undefined> = {}) =>
     new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
-      const child = spawn(tsx, [script, ...args], { env: { ...process.env, ...env } });
+      const child = spawn(tsx, [script, ...args], { env: { ...scrubbedEnv(), ...env } });
       let stdout = "";
       let stderr = "";
       child.stdout.on("data", (chunk) => { stdout += chunk; });
