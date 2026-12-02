@@ -205,6 +205,13 @@ export class ConsoleLLMTraceBackend implements ILLMTraceBackend {
 // ConsoleTraceMiddleware
 // ============================
 
+/** 宿主探针：GET /health（gateway/server.ts 的唯一健康路由；query 不影响判定）。 */
+function isHealthProbe(method: string, url: string): boolean {
+  if (method !== "GET") return false;
+  const q = url.indexOf("?");
+  return (q === -1 ? url : url.slice(0, q)) === "/health";
+}
+
 export class ConsoleTraceMiddleware implements ITraceMiddleware {
   readonly type = "console";
 
@@ -216,13 +223,21 @@ export class ConsoleTraceMiddleware implements ITraceMiddleware {
     const method = req.method ?? "GET";
     const url = req.url ?? "/";
     const startTime = Date.now();
+    // 健康探针成功不记行：宿主 Hermes 插件每 8s GET /health 一次，START+END 两行/探是
+    // gateway.stdout.log 的体量大头（2026-12-02 实测探针三行占 ~98%、2.8MB/天），淹掉
+    // 运行信号且该文件无轮转；失败（≥400 / 抛错）照记，探针失联时日志里仍看得见。
+    const quietProbe = isHealthProbe(method, url);
 
-    console.log(`${TAG}[middleware] REQUEST_START ${method} ${url}`);
+    if (!quietProbe) {
+      console.log(`${TAG}[middleware] REQUEST_START ${method} ${url}`);
+    }
 
     try {
       await handler();
       const durationMs = Date.now() - startTime;
-      console.log(`${TAG}[middleware] REQUEST_END ${method} ${url} status=${res.statusCode} duration=${durationMs}ms`);
+      if (!quietProbe || res.statusCode >= 400) {
+        console.log(`${TAG}[middleware] REQUEST_END ${method} ${url} status=${res.statusCode} duration=${durationMs}ms`);
+      }
     } catch (err) {
       const durationMs = Date.now() - startTime;
       const errMsg = err instanceof Error ? err.message : String(err);
