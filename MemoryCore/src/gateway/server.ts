@@ -342,6 +342,26 @@ export function buildPipelineWorkerHooks(
   };
 }
 
+/**
+ * TCP 建连 keepalive 诊断日志门控（`[skill-perf] tcp.connect`）：
+ * 默认关闭——该回调在 TCP 层拿不到 HTTP URL，会对每次 `/health` 探针短连接
+ * 打一条 debug（实测 ~0.9MB/天，占剩余 stdout 噪声 ~1/3）。需要排查反代/
+ * 网关连接复用时显式设 `TDAI_DEBUG_TCP_CONNECT=1` 启用。
+ */
+export function attachTcpConnectLogger(
+  server: Pick<http.Server, "on">,
+  logger: Pick<Logger, "debug">,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (env.TDAI_DEBUG_TCP_CONNECT !== "1") return false;
+  server.on("connection", (socket) => {
+    logger.debug?.(
+      `[skill-perf] tcp.connect t=${Date.now()} src=${socket.remoteAddress ?? "?"}:${socket.remotePort ?? "?"}`,
+    );
+  });
+  return true;
+}
+
 // ============================
 // Gateway Server
 // ============================
@@ -1002,13 +1022,8 @@ export class TdaiGateway {
       });
     });
 
-    // TCP-level：新 socket 打一条 debug，用来看 keepalive 是否命中（同一 src ip:port
-    // 在很短时间内多次触发这条 log = 反代/网关没复用连接）
-    this.server.on("connection", (socket) => {
-      this.logger.debug?.(
-        `[skill-perf] tcp.connect t=${Date.now()} src=${socket.remoteAddress ?? "?"}:${socket.remotePort ?? "?"}`,
-      );
-    });
+    // TCP-level keepalive 诊断（默认关闭；设 TDAI_DEBUG_TCP_CONNECT=1 启用）
+    attachTcpConnectLogger(this.server, this.logger);
 
     const { port, host } = this.config.server;
 
