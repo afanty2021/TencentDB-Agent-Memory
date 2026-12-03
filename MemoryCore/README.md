@@ -208,6 +208,7 @@ Environment variables override file configuration. Common settings:
 | `TDAI_LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible API URL |
 | `TDAI_LLM_MODEL` | `gpt-4o` | LLM model |
 | `TDAI_SKILL_ENABLED` | File configuration | Force-enable the Skill module |
+| `TDAI_DEBUG_TCP_CONNECT` | Unset (off) | Log one `[skill-perf] tcp.connect` debug line per accepted TCP connection (keepalive diagnostics for reverse-proxy connection reuse). Set to `1` to enable; read once at gateway start, so a change requires a gateway restart |
 
 Configuration templates:
 

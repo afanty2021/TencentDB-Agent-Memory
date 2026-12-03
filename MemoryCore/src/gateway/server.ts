@@ -346,7 +346,8 @@ export function buildPipelineWorkerHooks(
  * TCP 建连 keepalive 诊断日志门控（`[skill-perf] tcp.connect`）：
  * 默认关闭——该回调在 TCP 层拿不到 HTTP URL，会对每次 `/health` 探针短连接
  * 打一条 debug（实测 ~0.9MB/天，占剩余 stdout 噪声 ~1/3）。需要排查反代/
- * 网关连接复用时显式设 `TDAI_DEBUG_TCP_CONNECT=1` 启用。
+ * 网关连接复用时显式设 `TDAI_DEBUG_TCP_CONNECT=1` 启用（`start()` 时一次性读取，
+ * 改后需重启网关生效）。
  */
 export function attachTcpConnectLogger(
   server: Pick<http.Server, "on">,

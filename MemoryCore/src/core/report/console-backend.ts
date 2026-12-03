@@ -223,9 +223,11 @@ export class ConsoleTraceMiddleware implements ITraceMiddleware {
     const method = req.method ?? "GET";
     const url = req.url ?? "/";
     const startTime = Date.now();
-    // 健康探针成功不记行：宿主 Hermes 插件每 8s GET /health 一次，START+END 两行/探是
-    // gateway.stdout.log 的体量大头（2026-12-02 实测探针三行占 ~98%、2.8MB/天），淹掉
-    // 运行信号且该文件无轮转；失败（≥400 / 抛错）照记，探针失联时日志里仍看得见。
+    // 健康探针成功不记行：宿主 Hermes 插件 watchdog 每 ~10s GET /health 一次，START+END
+    // 两行/探是 gateway.stdout.log 的体量大头（实测 38.56 天 191MB 中探针字节占约一半、
+    // 近期切片 90%+），淹掉运行信号且该文件无轮转；失败（≥400 / 抛错）照记，探针失联时
+    // 日志里仍看得见。注意 handleHealth 恒 200（degraded 写在 body 里），故 degraded 态
+    // 同样静音——盯 degraded 应在 handleHealth 层打点，不靠探针日志。
     const quietProbe = isHealthProbe(method, url);
 
     if (!quietProbe) {

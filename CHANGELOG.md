@@ -9,6 +9,27 @@
 
 ---
 
+## [未发布]
+
+### 📉 可观测性降噪（2026-12-03）
+
+宿主插件对 `/health` 的周期探针与 TCP 短连接日志长期占据无轮转的
+`gateway.stdout.log`（实测 38.56 天 191MB：探针 START/END 各 66 万行、字节占约
+一半（近期切片 90%+），`tcp.connect` 66 万行 / 74MB），真实运行信号被淹没：
+
+- `ConsoleTraceMiddleware` 静音**成功的** `GET /health` 探针（`84ef117`）：
+  成功（<400）不再记 REQUEST_START / REQUEST_END；失败（≥400 或抛错）照记，
+  探针失联时日志里仍看得见。`handleHealth` 恒 200（degraded 写在 body 里），
+  degraded 态同样静音——盯 degraded 应在 handleHealth 层打点
+- TCP 建连诊断 `[skill-perf] tcp.connect` 抽成 `attachTcpConnectLogger` 并默认
+  关闭（`85fec88`）：排查反代/网关连接复用时显式设 `TDAI_DEBUG_TCP_CONNECT=1`
+  启用；`start()` 时一次性读取，改后需重启网关生效
+
+两项 2026-12-03 起在线上生效，实测残余日志量约为修复前的 14%，其余为真实
+诊断信号（pipeline / worker tick 的 DEBUG/INFO）。
+
+---
+
 ## [2.0.2-beta.1] — 2026-09-07
 
 ### 🗄️ MongoDB 存储后端（试验特性，可选，默认关闭）
