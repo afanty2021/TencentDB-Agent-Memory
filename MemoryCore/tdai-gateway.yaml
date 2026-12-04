@@ -72,7 +72,7 @@ llm:
   fallback:
     baseUrl: "http://127.0.0.1:8001/v1"
     apiKey: "${TDAI_LLM_FALLBACK_API_KEY}"
-    model: "Qwen3.6-35B-A3B-4bit"
+    model: "Qwen4-35B-A3B-4bit"
     timeoutMs: 180000
     tools: false
     freeCredit: true
