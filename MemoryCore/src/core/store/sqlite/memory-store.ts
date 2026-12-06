@@ -58,7 +58,7 @@ import type {
   AuditEntry,
   AuditQueryFilter,
 } from "../types.js";
-import { DEFAULT_ISOLATION_ID, rowMatchesIsolation } from "../types.js";
+import { buildIsolationWhere, DEFAULT_ISOLATION_ID, rowMatchesIsolation } from "../types.js";
 import { SKILLS_DDL, SKILL_FTS_DDL } from "../../skill/skill-store-ddl.js";
 import type { Logger } from "../../types.js";
 import type {
@@ -283,12 +283,15 @@ export class VectorStore implements IMemoryStore {
   // Prepared statements — FTS5 L1 (initialized in init())
   private stmtL1FtsInsert!: StatementSync;
   private stmtL1FtsDelete!: StatementSync;
-  private stmtL1FtsSearch!: StatementSync;
 
   // Prepared statements — FTS5 L0 (initialized in init())
   private stmtL0FtsInsert!: StatementSync;
   private stmtL0FtsDelete!: StatementSync;
-  private stmtL0FtsSearch!: StatementSync;
+
+  // FTS search statements are prepared on demand and cached per isolation WHERE
+  // clause: only the filter dimensions a caller explicitly sets appear in the
+  // clause, and the set of distinct shapes in practice is tiny.
+  private ftsSearchStmtCache = new Map<string, StatementSync>();
 
   /**
    * Create a VectorStore instance.
@@ -992,18 +995,6 @@ export class VectorStore implements IMemoryStore {
 
       this.stmtL1FtsDelete = this.db.prepare("DELETE FROM l1_fts WHERE record_id = ?");
 
-      this.stmtL1FtsSearch = this.db.prepare(`
-        SELECT record_id, content_original AS content, type, priority, scene_name,
-               session_key, session_id, team_id, task_id, user_id, agent_id, version,
-               timestamp_str, timestamp_start, timestamp_end,
-               metadata_json,
-               bm25(l1_fts) AS rank
-        FROM l1_fts
-        WHERE l1_fts MATCH ?
-        ORDER BY rank ASC
-        LIMIT ?
-      `);
-
       // L0 FTS prepared statements
       this.stmtL0FtsInsert = this.db.prepare(`
         INSERT INTO l0_fts (message_text, message_text_original, record_id,
@@ -1013,15 +1004,10 @@ export class VectorStore implements IMemoryStore {
 
       this.stmtL0FtsDelete = this.db.prepare("DELETE FROM l0_fts WHERE record_id = ?");
 
-      this.stmtL0FtsSearch = this.db.prepare(`
-        SELECT record_id, message_text_original AS message_text,
-               session_key, session_id, team_id, task_id, user_id, agent_id, role, recorded_at, timestamp,
-               bm25(l0_fts) AS rank
-        FROM l0_fts
-        WHERE l0_fts MATCH ?
-        ORDER BY rank ASC
-        LIMIT ?
-      `);
+      // Search statements are prepared lazily per isolation clause (see
+      // prepareFtsSearch) — reset the cache here so a re-init never reuses
+      // statements bound to a previous db handle.
+      this.ftsSearchStmtCache.clear();
 
       this.ftsAvailable = true;
       this.logger?.debug?.(`${TAG} FTS5 tables initialized (l1_fts, l0_fts) [schema v2 — jieba segmented]`);
@@ -2996,6 +2982,43 @@ export class VectorStore implements IMemoryStore {
   }
 
   /**
+   * Prepare (and cache) an FTS search statement with the isolation WHERE
+   * clause baked in. The clause shape varies per caller (only explicitly-set
+   * filter dimensions appear), so statements are cached keyed by `kind:clause`.
+   */
+  private prepareFtsSearch(kind: "l1" | "l0", clause: string): StatementSync {
+    const key = `${kind}:${clause}`;
+    let stmt = this.ftsSearchStmtCache.get(key);
+    if (!stmt) {
+      const whereSql = clause ? ` AND ${clause}` : "";
+      stmt =
+        kind === "l1"
+          ? this.db.prepare(`
+              SELECT record_id, content_original AS content, type, priority, scene_name,
+                     session_key, session_id, team_id, task_id, user_id, agent_id, version,
+                     timestamp_str, timestamp_start, timestamp_end,
+                     metadata_json,
+                     bm25(l1_fts) AS rank
+              FROM l1_fts
+              WHERE l1_fts MATCH ?${whereSql}
+              ORDER BY rank ASC
+              LIMIT ?
+            `)
+          : this.db.prepare(`
+              SELECT record_id, message_text_original AS message_text,
+                     session_key, session_id, team_id, task_id, user_id, agent_id, role, recorded_at, timestamp,
+                     bm25(l0_fts) AS rank
+              FROM l0_fts
+              WHERE l0_fts MATCH ?${whereSql}
+              ORDER BY rank ASC
+              LIMIT ?
+            `);
+      this.ftsSearchStmtCache.set(key, stmt);
+    }
+    return stmt;
+  }
+
+  /**
    * FTS5 keyword search on L1 records.
    * Returns top-`limit` results sorted by BM25 relevance (highest first).
    *
@@ -3007,8 +3030,14 @@ export class VectorStore implements IMemoryStore {
   searchL1Fts(ftsQuery: string, limit = 20, filter?: IsolationFilter): FtsSearchResult[] {
     if (this.degraded || !this.ftsAvailable) return [];
     try {
-      const retrieveLimit = filter ? Math.max(limit * 5, limit) : limit;
-      const rows = this.stmtL1FtsSearch.all(ftsQuery, retrieveLimit) as Array<{
+      // Isolation must be pushed INTO the SQL WHERE (buildIsolationWhere) so
+      // foreign rows cannot consume the LIMIT window — filtering only after
+      // retrieval starved tenants whose rows are the minority in a shared
+      // store (2026-12-06 live incident: owner recall returned 0 with 49 true
+      // matches). rowMatchesIsolation below stays as a post-retrieve safety
+      // net, mirroring the vector-recall re-check convention.
+      const { clause, params } = buildIsolationWhere(filter);
+      const rows = this.prepareFtsSearch("l1", clause).all(ftsQuery, ...params, limit) as Array<{
         record_id: string;
         content: string;
         type: string;
@@ -3070,8 +3099,9 @@ export class VectorStore implements IMemoryStore {
   searchL0Fts(ftsQuery: string, limit = VectorStore.FTS_DEFAULT_LIMIT, filter?: IsolationFilter): L0FtsSearchResult[] {
     if (this.degraded || !this.ftsAvailable) return [];
     try {
-      const retrieveLimit = filter ? Math.max(limit * 5, limit) : limit;
-      const rows = this.stmtL0FtsSearch.all(ftsQuery, retrieveLimit) as Array<{
+      // Same pushdown as searchL1Fts — see the rationale there.
+      const { clause, params } = buildIsolationWhere(filter);
+      const rows = this.prepareFtsSearch("l0", clause).all(ftsQuery, ...params, limit) as Array<{
         record_id: string;
         message_text: string;
         session_key: string;
