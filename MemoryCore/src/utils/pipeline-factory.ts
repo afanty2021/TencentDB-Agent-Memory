@@ -1290,6 +1290,9 @@ export function createL3Runner(opts: {
         llmRunner,
         storage: scopedStore,
         traceContext: scopeIsolation,
+        // 与 L2 同口径：不传时 PersonaGenerator 用自带的 180_000 缺省，把配置的
+        // llm.timeoutMs 顶掉——live 画像生成成功样本 126s，180s 处被掐断即整轮白跑。
+        timeoutMs: cfg.llm.timeoutMs,
       });
       const genResult = await generator.generateLocalPersona(reason);
 
