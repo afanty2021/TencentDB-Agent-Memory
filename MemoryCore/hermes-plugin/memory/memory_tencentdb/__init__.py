@@ -114,6 +114,71 @@ def _normalize_user_id(raw: Any) -> Optional[str]:
     return uid
 
 
+# ---------------------------------------------------------------------------
+# Prefetch shaping (2026-12-06 cron recall study): the generated L3 persona
+# inlines every scene block body under its "Scene Navigation" heading (~10.5k
+# of the live owner persona's 12.1k chars) — pure duplication at injection
+# time, since <scene-navigation> already lists the scenes and the ONE body the
+# query points at is re-injected separately as <scene-block>. The doctrine
+# above the heading is kept.
+# ---------------------------------------------------------------------------
+
+_PERSONA_MAX_CHARS = 6000
+_SCENE_HINT_MAX_CHARS = 4500
+# A scene name must share at least this many character bigrams with the query
+# before its body is worth injecting — cron turns reach their scene through the
+# dedicated memory_query; random human asks stay below the bar.
+_SCENE_HINT_MIN_BIGRAMS = 2
+
+_SCENE_NAV_HEADING_RE = re.compile(r"(?m)^#{1,6}[ \t]*[^\n]*Scene[ \t]*Navigation[^\n]*$")
+_ANY_H1_H2_RE = re.compile(r"(?m)^#{1,2}[ \t]")
+
+
+def compress_persona(text: str) -> str:
+    """Injection view of an L3 persona: doctrine kept, inlined scene index dropped.
+
+    Cut from the "Scene Navigation" heading to the next same-or-higher-level
+    heading (the scene sections are ``###`` under an ``##`` index; anything
+    after the index at ``#``/``##`` level survives). A persona without the
+    heading only gets the length cap. Non-string input (a degraded/mocked
+    response) compresses to empty — callers skip an empty core.
+    """
+    if not isinstance(text, str) or not text:
+        return ""
+    m = _SCENE_NAV_HEADING_RE.search(text)
+    if m:
+        rest = text[m.end():]
+        nxt = _ANY_H1_H2_RE.search(rest)
+        text = (text[:m.start()].rstrip() + ("\n\n" + rest[nxt.start():].strip() if nxt else "")).strip()
+    if len(text) > _PERSONA_MAX_CHARS:
+        text = text[:_PERSONA_MAX_CHARS].rstrip() + "\n\n[…persona trimmed to the injection budget]"
+    return text
+
+
+def _scene_bigrams(s: str) -> set:
+    """Character bigrams of a scene name / query, ignoring separators and extension."""
+    cleaned = re.sub(r"[\s\-.md/_]+", "", s or "")
+    return {cleaned[i:i + 2] for i in range(len(cleaned) - 1)} if len(cleaned) >= 2 else set()
+
+
+def pick_scene_for_query(query: str, scene_paths: List[str]) -> Optional[str]:
+    """The scene block whose NAME shares the most character bigrams with the query.
+
+    Returns ``None`` when no name clears ``_SCENE_HINT_MIN_BIGRAMS`` — the common
+    case for human asks that have nothing to do with any cataloged scene.
+    """
+    q = _scene_bigrams(query)
+    if not q:
+        return None
+    best: Optional[str] = None
+    best_hits = _SCENE_HINT_MIN_BIGRAMS - 1
+    for path in scene_paths or []:
+        hits = len(q & _scene_bigrams(path))
+        if hits > best_hits:
+            best, best_hits = path, hits
+    return best
+
+
 def _resolve_gateway_port(default: int = _DEFAULT_GATEWAY_PORT) -> int:
     """Resolve MEMORY_TENCENTDB_GATEWAY_PORT with validation."""
     raw = os.environ.get("MEMORY_TENCENTDB_GATEWAY_PORT")
@@ -873,11 +938,14 @@ class MemoryTencentdbProvider(MemoryProvider):
                     + "\n</relevant-memories>"
                 )
 
-            # L3 core (persona)
+            # L3 core (persona) — injection view only (doctrine kept, inlined
+            # scene index dropped; the store keeps the full text).
             l3_data = results.get("l3", {})
             core_text = l3_data.get("data", {}).get("content", "")
             if core_text:
-                parts.append(f"<user-core>\n{core_text}\n</user-core>")
+                core_text = compress_persona(core_text)
+                if core_text:
+                    parts.append(f"<user-core>\n{core_text}\n</user-core>")
 
             # L2 scene navigation
             l2_data = results.get("l2", {})
@@ -893,6 +961,31 @@ class MemoryTencentdbProvider(MemoryProvider):
                     + "\n".join(lines)
                     + "\n</scene-navigation>"
                 )
+
+                # The one scene block the query actually points at, inlined as
+                # read-only context (its body was dropped from <user-core>, and
+                # cron turns only ever get scene NAMES without this). One extra
+                # read, only when a name matches; failures stay non-fatal.
+                try:
+                    scene_path = pick_scene_for_query(query, [s.get("path", "") for s in l2_entries])
+                    if scene_path:
+                        scene_resp = self._client.scenario_read(
+                            path=scene_path,
+                            team_id=self._team_id,
+                            agent_id=self._agent_id,
+                            user_id=self._effective_user_id() or self._user_id,
+                        )
+                        scene_body = (scene_resp.get("data") or {}).get("content") or ""
+                        if scene_body:
+                            if len(scene_body) > _SCENE_HINT_MAX_CHARS:
+                                scene_body = scene_body[:_SCENE_HINT_MAX_CHARS].rstrip() + "\n[…trimmed]"
+                            parts.append(
+                                "<scene-block>\n"
+                                f"Scene: {scene_path.replace('.md', '')}\n\n{scene_body}\n"
+                                "</scene-block>"
+                            )
+                except Exception as scene_err:
+                    logger.debug("memory-tencentdb scene-block prefetch skipped: %s", scene_err)
 
             self._record_success()
             return "\n\n".join(parts) if parts else ""
@@ -913,6 +1006,7 @@ class MemoryTencentdbProvider(MemoryProvider):
         *,
         session_id: str = "",
         turn_author: Optional[Dict[str, Any]] = None,
+        memory_write: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Send the turn to Gateway for capture (non-blocking).
 
@@ -923,9 +1017,27 @@ class MemoryTencentdbProvider(MemoryProvider):
         shape as the ``on_turn_start`` kwargs). Its id is snapshotted HERE,
         at call time — never re-read from ``self._current_user`` inside the
         background thread, which by then may already describe the NEXT turn.
+
+        ``memory_write`` is a scheduled turn's capture policy (Hermes forwards it
+        through the same signature gate): ``{"mode": "none"}`` skips the capture
+        entirely; ``{"mode": "output_only", "label": ...}`` replaces the user side
+        with ``label`` so a cron task book never reaches memory while the
+        assistant output still does (2026-12-06 operator ruling: only the weekly
+        report persists, and only its output). Absent/unknown mode → capture in
+        full, exactly as before.
         """
         if not self._ensure_alive_for_request() or not self._client:
             return
+
+        policy = memory_write if isinstance(memory_write, dict) else None
+        mode = (policy or {}).get("mode")
+        if mode == "none":
+            logger.debug("memory-tencentdb sync skipped: memory_write mode=none")
+            return
+        user_for_memory = user_content
+        if mode == "output_only":
+            label = (policy or {}).get("label")
+            user_for_memory = label.strip() if isinstance(label, str) and label.strip() else "[cron turn]"
 
         effective_session = session_id or self._session_id
         client = self._client
@@ -944,7 +1056,7 @@ class MemoryTencentdbProvider(MemoryProvider):
         user_ts = now.replace(microsecond=max(0, now.microsecond - 1000)).isoformat().replace("+00:00", "Z")
         assistant_ts = now.isoformat().replace("+00:00", "Z")
         messages = [
-            {"role": "user", "content": user_content, "timestamp": user_ts},
+            {"role": "user", "content": user_for_memory, "timestamp": user_ts},
             {"role": "assistant", "content": assistant_content, "timestamp": assistant_ts},
         ]
 

@@ -1,0 +1,219 @@
+"""Scheduled-turn memory knobs: the ``memory_write`` capture policy and the
+prefetch shaping (persona compression + scene-block hint).
+
+2026-12-06 cron recall study + operator ruling:
+  - a captured cron task book re-enters recall as self-echo; only the weekly
+    report is worth persisting and only its output → ``sync_turn`` accepts
+    ``memory_write`` (``{"mode": "none"}`` skips capture, ``{"mode":
+    "output_only", "label": ...}`` replaces the user side with the label) and
+    keeps full capture as the fail-open default;
+  - the generated persona inlines every scene body (~10.5k of 12.1k chars) —
+    the injection view drops the inlined index (doctrine kept) and re-injects
+    the ONE body the query points at as ``<scene-block>``.
+
+The ``memory_write`` kwarg must stay an explicit KEYWORD_ONLY sync_turn
+parameter: Hermes forwards it only when the provider signature names it.
+Tests use mocks for the supervisor / client (same style as the identity suite).
+"""
+
+from __future__ import annotations
+
+import inspect
+import threading
+from unittest.mock import MagicMock
+
+import pytest
+
+from plugins.memory.memory_tencentdb import (
+    MemoryTencentdbProvider,
+    _PERSONA_MAX_CHARS,
+    compress_persona,
+    pick_scene_for_query,
+)
+from plugins.memory.memory_tencentdb.tests.test_multi_user_identity import (
+    FakeSupervisor,
+    _wait_until,
+)
+
+
+@pytest.fixture()
+def fast_watchdog(monkeypatch):
+    """Collapse watchdog cadence so teardown joins are snappy (identity-suite parity)."""
+    import plugins.memory.memory_tencentdb as mod
+
+    monkeypatch.setattr(mod, "_WATCHDOG_INTERVAL_SECS", 0.05)
+    monkeypatch.setattr(mod, "_WATCHDOG_SHUTDOWN_TIMEOUT_SECS", 0.5)
+    monkeypatch.setattr(mod, "_RECOVER_COOLDOWN_SECS", 0)
+    yield
+
+
+@pytest.fixture()
+def provider_with_fake_supervisor(monkeypatch, fast_watchdog):
+    """Yield a provider wired to a FakeSupervisor with a MagicMock client."""
+    import plugins.memory.memory_tencentdb as mod
+
+    fake = FakeSupervisor()
+
+    def _factory(*args, **kwargs):
+        return fake
+
+    monkeypatch.setattr(mod, "GatewaySupervisor", _factory)
+    monkeypatch.setenv("MEMORY_TENCENTDB_GATEWAY_CMD", "fake-cmd")
+
+    provider = MemoryTencentdbProvider()
+    provider.initialize(session_id="cron-policy-session", user_id="test-user")
+    provider._fake = fake  # attach for test access
+
+    assert _wait_until(lambda: provider._gateway_available, timeout=2.0)
+
+    try:
+        yield provider
+    finally:
+        provider.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# sync_turn: the memory_write capture policy
+# ---------------------------------------------------------------------------
+
+
+def test_sync_turn_signature_declares_memory_write():
+    """Hermes gates the kwarg on the provider signature — it must be explicit."""
+    params = inspect.signature(MemoryTencentdbProvider.sync_turn).parameters
+    assert params["memory_write"].kind is inspect.Parameter.KEYWORD_ONLY
+
+
+@pytest.fixture()
+def _capture(provider_with_fake_supervisor):
+    """Return (provider, client) with a clean conversation_add mock."""
+    provider = provider_with_fake_supervisor
+    client = provider._fake.client
+    client.conversation_add.reset_mock()
+    return provider, client
+
+
+def _wait_sync_done(client, timeout: float = 3.0) -> None:
+    import time
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and client.conversation_add.call_args is None:
+        time.sleep(0.02)
+
+
+class TestSyncTurnMemoryWritePolicy:
+    def test_mode_none_skips_capture_entirely(self, _capture):
+        provider, client = _capture
+
+        provider.sync_turn("任务书全文……", "产出", session_id="s1", memory_write={"mode": "none"})
+
+        import time
+        time.sleep(0.2)
+        client.conversation_add.assert_not_called()
+
+    def test_mode_output_only_replaces_user_side_with_label(self, _capture):
+        provider, client = _capture
+
+        provider.sync_turn(
+            "[CRON HINT …] 缺书自动补搜任务书……", "本周产出：3 份教案",
+            session_id="s1", memory_write={"mode": "output_only", "label": "[cron] 教师周报-wendy"},
+        )
+        _wait_sync_done(client)
+
+        messages = client.conversation_add.call_args.kwargs["messages"]
+        assert messages[0]["content"] == "[cron] 教师周报-wendy"
+        assert messages[1]["content"] == "本周产出：3 份教案"
+
+    def test_mode_output_only_without_label_defaults(self, _capture):
+        provider, client = _capture
+
+        provider.sync_turn("task book", "out", session_id="s1", memory_write={"mode": "output_only"})
+        _wait_sync_done(client)
+
+        assert client.conversation_add.call_args.kwargs["messages"][0]["content"] == "[cron turn]"
+
+    @pytest.mark.parametrize("policy", [None, {}, {"mode": "unknown"}, "none", 42],
+                             ids=["absent", "empty-dict", "unknown-mode", "bare-string", "int"])
+    def test_no_usable_policy_captures_in_full(self, _capture, policy):
+        """Fail-open default: the historical full capture, unchanged."""
+        provider, client = _capture
+
+        provider.sync_turn("原始任务书", "产出", session_id="s1", memory_write=policy)
+        _wait_sync_done(client)
+
+        messages = client.conversation_add.call_args.kwargs["messages"]
+        assert messages[0]["content"] == "原始任务书"
+        assert messages[1]["content"] == "产出"
+
+
+# ---------------------------------------------------------------------------
+# prefetch shaping: persona compression
+# ---------------------------------------------------------------------------
+
+_DOCTRINE = (
+    "# Team Operating Doctrine\n\n## Core Principles\n\n原则正文……\n\n"
+    "## Reusable SOPs\n\nSOP 正文……\n"
+)
+_SCENE_INDEX = (
+    "## 🗺️ Scene Navigation (Scene Index)\n\n"
+    "### Path: scene_blocks/图书检索-缺书监控与补搜策略.md\n\n补搜词可用编者/编组……\n\n"
+    "### Path: scene_blocks/师训平台-每日简报与活跃解读.md\n\n活跃解读方法……\n"
+)
+
+
+class TestCompressPersona:
+    def test_drops_the_inlined_scene_index_keeps_the_doctrine(self):
+        persona = _DOCTRINE + _SCENE_INDEX
+        out = compress_persona(persona)
+        assert "Team Operating Doctrine" in out
+        assert "Reusable SOPs" in out
+        assert "Scene Navigation" not in out
+        assert "补搜词可用编者" not in out
+        assert len(out) < len(persona) - 50
+
+    def test_a_higher_level_section_after_the_index_survives(self):
+        persona = _DOCTRINE + _SCENE_INDEX + "\n# Appendix\n\n附则正文\n"
+        out = compress_persona(persona)
+        assert "Appendix" in out
+        assert "附则正文" in out
+        assert "Scene Navigation" not in out
+
+    def test_persona_without_the_index_passes_through(self):
+        assert compress_persona(_DOCTRINE) == _DOCTRINE
+
+    def test_length_cap_even_without_an_index(self):
+        persona = "# Persona\n\n" + ("很长的一行。" * 2000)
+        out = compress_persona(persona)
+        assert len(out) <= _PERSONA_MAX_CHARS + 60
+        assert out.startswith("# Persona")
+
+    def test_empty_persona_stays_empty(self):
+        assert compress_persona("") == ""
+
+
+# ---------------------------------------------------------------------------
+# prefetch shaping: the scene-block hint
+# ---------------------------------------------------------------------------
+
+
+class TestPickSceneForQuery:
+    SCENES = [
+        "AI学习工具-信息溯源与素材评估.md",
+        "图书检索-缺书监控与补搜策略.md",
+        "家校协作-分工节奏与沟通机制.md",
+        "小学英语课-教学设计与检测闭环.md",
+        "师训平台-学习路径推荐.md",
+        "师训平台-每日简报与活跃解读.md",
+        "微信文章-抓取入库流程.md",
+    ]
+
+    def test_missing_book_query_picks_the_book_scene(self):
+        assert pick_scene_for_query("Z-Library 缺书 补搜 入库", self.SCENES) == "图书检索-缺书监控与补搜策略.md"
+
+    def test_brief_query_picks_the_brief_scene(self):
+        assert pick_scene_for_query("师训平台 活跃教师 登录 学习时长 解读", self.SCENES) == "师训平台-每日简报与活跃解读.md"
+
+    def test_unrelated_query_picks_nothing(self):
+        assert pick_scene_for_query("帮我看看这个报错日志", self.SCENES) is None
+
+    def test_empty_scenes_or_query_picks_nothing(self):
+        assert pick_scene_for_query("缺书 补搜", []) is None
+        assert pick_scene_for_query("", self.SCENES) is None
