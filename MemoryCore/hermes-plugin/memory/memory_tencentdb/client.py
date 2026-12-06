@@ -42,7 +42,7 @@ def truncate_query_utf16(query: str, max_units: int = GATEWAY_MAX_QUERY_UNITS) -
     if len(encoded) <= limit_bytes:
         return query
     truncated = encoded[:limit_bytes].decode("utf-16-le", errors="ignore")
-    logger.warning(
+    logger.debug(
         "memory-tencentdb query truncated to Gateway limit: %d -> %d UTF-16 units",
         len(encoded) // 2,
         len(truncated.encode("utf-16-le")) // 2,

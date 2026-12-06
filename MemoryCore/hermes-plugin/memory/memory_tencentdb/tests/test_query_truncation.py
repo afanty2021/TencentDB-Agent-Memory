@@ -18,6 +18,7 @@ These tests stub ``_post`` so they neither spawn processes nor open sockets.
 from __future__ import annotations
 
 import json
+import logging
 from unittest.mock import patch
 
 import pytest
@@ -97,6 +98,23 @@ class TestNoQueryMaterialInLogs:
     def test_truncation_warning_logs_lengths_only(self, capturing_client, caplog):
         client, _ = capturing_client
         sentinel = "SECRET-TEACHER-CONTENT-7f3a"
-        with caplog.at_level("WARNING", logger="plugins.memory.memory_tencentdb.client"):
+        # DEBUG, not WARNING: the clamp's line is a debug trace since 2026-12-06, and a capture
+        # window above its level would make the "no query material" check pass vacuously.
+        with caplog.at_level("DEBUG", logger="plugins.memory.memory_tencentdb.client"):
             client.atomic_search(sentinel + "x" * 3000)
+        truncated = [r for r in caplog.records if "query truncated to Gateway limit" in r.getMessage()]
+        assert len(truncated) == 1  # positive control: the line under test was actually captured
         assert sentinel not in caplog.text
+
+    def test_truncation_is_logged_at_debug_not_warning(self, capturing_client, caplog):
+        """Two fixed cron prompts trip the clamp every day (2026-12-06 log audit); that is a
+        trace, not an alarm — the line must not reach WARNING and above."""
+        client, _ = capturing_client
+        query = "q" * 3000
+        with caplog.at_level("DEBUG", logger="plugins.memory.memory_tencentdb.client"):
+            client.atomic_search(query)
+        truncated = [r for r in caplog.records if "query truncated to Gateway limit" in r.getMessage()]
+        assert [r.levelno for r in truncated] == [logging.DEBUG]
+        assert truncated[0].getMessage() == (
+            f"memory-tencentdb query truncated to Gateway limit: {_units(query)} -> {WIRE_LIMIT_UNITS} UTF-16 units")
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
