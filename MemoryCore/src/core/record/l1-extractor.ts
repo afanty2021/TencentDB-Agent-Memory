@@ -137,8 +137,9 @@ export async function extractL1Memories(params: {
      * Override LLM timeout for the extraction AND dedup judgment calls
      * (milliseconds). Undefined keeps the historical 180_000 default; the
      * pipeline factory inherits cfg.llm.timeoutMs so L1 shares the L2/L3
-     * budget (2026-12-08 review D5 — the 180s cap truncated real extractions
-     * that the configured timeout would have allowed).
+     * budget (2026-12-08 review D5 — the hardcoded 180s was out of sync with
+     * the configured timeout; zero L1 timeouts in the 12-03→12-08 log window,
+     * aligned per owner ruling rather than an observed failure).
      */
     llmTimeoutMs?: number;
     /**

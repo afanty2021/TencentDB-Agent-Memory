@@ -16,8 +16,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
+import { CleanContextRunner } from "../../../utils/clean-context-runner.js";
 import { extractL1Memories } from "../l1-extractor.js";
 import { batchDedup } from "../l1-dedup.js";
 import type { LLMRunner } from "../../types.js";
@@ -170,6 +171,61 @@ describe("batchDedup llmTimeoutMs（去重判定调用）", () => {
       llmRunner: scriptedRunner(seen, ["THROW"]),
     });
     expect(seen[0].timeoutMs).toBe(180_000);
+  });
+});
+
+describe("CleanContextRunner 路径（else 分支）llmTimeoutMs——12-08 复审 N-8", () => {
+  // live 网关走 host-neutral 分支，else（CleanContextRunner / OpenClaw 路径）此前只有
+  // 头注把它写进契约、没有验证——回退 else 的 timeoutMs 六例全绿（变异 V-C2/V-C3）。
+  // 桩掉原型 run：构造函数只是模型解析，run 的真实 OpenClaw 工作不进测试。
+
+  it("抽取：不传 llmRunner → CleanContextRunner.run 收到继承值", async () => {
+    const baseDir = makeBaseDir();
+    const seen: RunParams[] = [];
+    const spy = vi.spyOn(CleanContextRunner.prototype, "run").mockImplementation(async (p) => {
+      seen.push(p);
+      throw new Error("stop-after-capture");
+    });
+    try {
+      await extractL1Memories({
+        messages: [GATE_PASSING_MESSAGE],
+        sessionKey: "sess-timeout-ccr-a",
+        baseDir,
+        config: {},
+        options: { llmTimeoutMs: 600_000 },   // 无 llmRunner → else 分支
+      });
+      expect(seen).toHaveLength(1);
+      expect(seen[0].taskId).toBe("l1-extraction");
+      expect(seen[0].timeoutMs).toBe(600_000);
+    } finally {
+      spy.mockRestore();
+      fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+  });
+
+  it("去重：不传 llmRunner → CleanContextRunner.run 收到继承值", async () => {
+    const seen: RunParams[] = [];
+    const spy = vi.spyOn(CleanContextRunner.prototype, "run").mockImplementation(async (p) => {
+      seen.push(p);
+      throw new Error("stop-after-capture");
+    });
+    try {
+      const decisions = await batchDedup({
+        memories: memoryWithId(),
+        config: {},
+        vectorStore: ftsOnlyStore(),
+        embeddingService: undefined,
+        llmTimeoutMs: 600_000,                 // 无 llmRunner → else 分支
+      });
+      expect(seen).toHaveLength(1);
+      expect(seen[0].taskId).toBe("l1-conflict-detection");
+      expect(seen[0].timeoutMs).toBe(600_000);
+      // runner 失败按契约回落 store-all（去重失败不丢档）
+      expect(decisions).toHaveLength(1);
+      expect(decisions[0].action).toBe("store");
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 

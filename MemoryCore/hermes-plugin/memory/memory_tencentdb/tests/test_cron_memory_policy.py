@@ -203,6 +203,16 @@ class TestCompressPersona:
         out = compress_persona(persona)
         assert 6000 < len(out) <= 6100
 
+    def test_length_cap_just_over_line(self):
+        """Info 2（12-08 复审）：「刚过帽线」区间成钉——触发阈值本身就是帽
+        （``len > _PERSONA_MAX_CHARS``），不是帽+1500。12k/14k 的大输入在触发线被
+        抬高后照样被裁（P-C5 变异因此幸存），这条刚过线的输入不会。"""
+        persona = "# Persona\n\n" + ("较长的一行。" * 1000)  # 6 010 chars——刚过 6 000
+        assert _PERSONA_MAX_CHARS < len(persona) <= _PERSONA_MAX_CHARS + 100
+        out = compress_persona(persona)
+        assert len(out) <= _PERSONA_MAX_CHARS + 60
+        assert out.endswith("[…persona trimmed to the injection budget]")
+
     def test_empty_persona_stays_empty(self):
         assert compress_persona("") == ""
 

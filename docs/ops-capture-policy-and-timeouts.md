@@ -30,12 +30,20 @@
 ## LLM 超时预算（`llm.timeoutMs`）
 
 - **12-08 起 L1 与 L2/L3 同预算**：`createL1Runner` 把 `cfg.llm.timeoutMs` 传进
-  `extractL1Memories`（抽取调用）与 `batchDedup`（冲突判定调用）——此前 L1 写死 180_000，
-  真实抽取在 180s 处被掐、整轮白跑（与 12-06 修掉的 L3 同型）。
+  `extractL1Memories`（抽取调用）与 `batchDedup`（冲突判定调用）——此前 L1 写死 180_000
+  与配置脱节（12-08 复审 N-3 订正：12-03→12-08 日志窗内 L1 抽取 47 次、零超时，未观测到
+  掐断，是按所有者 D5 裁定对齐、不是修现实故障；L1 的 LLM 失败是扣住游标下次重抽、不丢
+  L0——「整轮白跑」是 L3 的故障形态，不是 L1 的）。
 - 直构 `extractL1Memories` / `batchDedup` 不传 `llmTimeoutMs` 时保持 180_000 缺省
   （OpenClaw 路径与脚本行为不变）；`PersonaGenerator` 同样 180_000 缺省、装配点继承配置。
 - live（gateway）：`llm.timeoutMs=600000`；仓内 `tdai-gateway.standalone.yaml` 显式 120000——
   部署改超时预算改的是配置，不是代码。
+- **例外（12-08 复审 Info 12）**：`src/core/scene/scene-condense.ts` 的
+  `SCENE_CONDENSE_TIMEOUT_MS = 180_000` 是独立的单次预算（11-29 设计），**不随**
+  `llm.timeoutMs` 变；「管 L1+L2+L3」的口径不含它。
+- **单次调用的最坏墙钟（Info 12）**：每次尝试各拿一份 `timeoutMs` 预算、回落端点另起一份
+  （`adapters/standalone/llm-runner.ts`）——live 600000 下最坏约 1200 秒（此前 180+180≈360
+  秒）；一轮 L1 有抽取与判定两次调用。只在模型挂住时体现（捕获走后台 worker），不是常态延迟。
 
 ## 测试与变异账
 

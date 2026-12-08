@@ -1,8 +1,9 @@
 /**
  * createL1Runner 装配钉（2026-12-08 评审 D5）：cfg.llm.timeoutMs 必须传进
  * extractL1Memories 的 options.llmTimeoutMs——L1 抽取（含其去重判定）从此与
- * L2/L3 共用同一超时预算（live 600000；此前 L1 写死 180_000，真实抽取在 180s
- * 处被掐）。mock 掉 extractL1Memories / prompt resolver / checkpoint / reporter，
+ * L2/L3 共用同一超时预算（live 600000；此前 L1 写死 180_000 与配置脱节——
+ * 日志窗内未观测到掐断，按所有者 D5 裁定对齐）。mock 掉 extractL1Memories /
+ * prompt resolver / checkpoint / reporter，
  * 真跑 runner 闭包的装配参数（pipeline-factory-l1-cursor.test.ts 同款）。
  */
 import { describe, expect, it, vi } from "vitest";
