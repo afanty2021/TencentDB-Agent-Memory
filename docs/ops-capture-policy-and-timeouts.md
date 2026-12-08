@@ -1,0 +1,41 @@
+# 运维文档：记忆捕获策略、预取塑形与 LLM 超时预算
+
+> 2026-12-08 补（12-07 评审 M-25/M-26 + D5 落地）。cron 记忆行为与超时预算的旋钮面
+> 集中在 `sync_turn(memory_write=)`、预取塑形常数和 `llm.timeoutMs` 三处。
+
+## sync_turn 的捕获策略（`memory_write` kwarg）
+
+- **必须保持显式 KEYWORD_ONLY 参数**：Hermes 只在 provider 签名声明该参时才转发
+  （ABI 签名门）——改名/收掉参数 = 静默回到全量捕获。
+- `{"mode": "none"}`：整回合不捕获（L0 都不写）；`{"mode": "output_only", "label": "…"}`：
+  user 侧换成 label 只留产出；**缺省 / 未知 mode / 坏 shape = fail-open 全量捕获**（历史行为）。
+  这个 fail-open 是有意的：策略丢了只多记、不丢档；排障时先查「捕获怎么变多了」= 策略没送达。
+- 送达链：Hermes scheduler → agent 暂存 → `sync_all` 签名门 → `sync_turn`。中断链路任意一环
+  的症状都是「全量捕获回潮」， Hermes 侧的丢弃告警（scheduler WARN `DROPPED`）是第一观测点。
+
+## 预取塑形（prefetch）
+
+- `compress_persona`：注入视图把画像截到 **6000 字**（`_PERSONA_MAX_CHARS`），截法=丢尾部主题章
+  （怎么说话/怎么判断），库内全文不动；「Scene Navigation」索引段整段剥掉、命中场景时以
+  `<scene-block>` 正文重注入（预算 **4500 字**）。
+- 场景命中闸 = 查询与场景名的连续双字 ≥ **2**（`_scene_bigrams`；「师训」「平台」「简报」是
+  本站日常词汇，命中面偏宽）。**适用面 = 所有用户的所有回合**（2026-12-08 评审 D4 未裁，现状保留）。
+- 命中时多一次 `scenario_read`；失败被吞后仍记成功——排障看 `scenario_read` 的实参而非返回。
+
+## LLM 超时预算（`llm.timeoutMs`）
+
+- **12-08 起 L1 与 L2/L3 同预算**：`createL1Runner` 把 `cfg.llm.timeoutMs` 传进
+  `extractL1Memories`（抽取调用）与 `batchDedup`（冲突判定调用）——此前 L1 写死 180_000，
+  真实抽取在 180s 处被掐、整轮白跑（与 12-06 修掉的 L3 同型）。
+- 直构 `extractL1Memories` / `batchDedup` 不传 `llmTimeoutMs` 时保持 180_000 缺省
+  （OpenClaw 路径与脚本行为不变）；`PersonaGenerator` 同样 180_000 缺省、装配点继承配置。
+- live（gateway）：`llm.timeoutMs=600000`；仓内 `tdai-gateway.standalone.yaml` 显式 120000——
+  部署改超时预算改的是配置，不是代码。
+
+## 测试与变异账
+
+- 超时链钉：`src/core/record/__tests__/l1-timeout.test.ts`（抽取/去重/两跳）+
+  `src/utils/__tests__/pipeline-factory-l1-timeout.test.ts`（装配点）；
+  `persona-generator-timeout.test.ts`（L3）。
+- **变异清单归档惯例（2026-12-08 起）**：凡「N/N 变异全杀」的验收声明，变异定义与跑账输出
+  随提交或评审目录归档、可复跑（2026-12-07 评审 M-26：只报数字不出清单的账无法复核）。
