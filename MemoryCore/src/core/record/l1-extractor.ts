@@ -134,6 +134,14 @@ export async function extractL1Memories(params: {
     /** Override embedding timeout for capture-path calls (milliseconds) */
     embeddingTimeoutMs?: number;
     /**
+     * Override LLM timeout for the extraction AND dedup judgment calls
+     * (milliseconds). Undefined keeps the historical 180_000 default; the
+     * pipeline factory inherits cfg.llm.timeoutMs so L1 shares the L2/L3
+     * budget (2026-12-08 review D5 — the 180s cap truncated real extractions
+     * that the configured timeout would have allowed).
+     */
+    llmTimeoutMs?: number;
+    /**
      * Host-neutral LLM runner. When provided, used instead of creating
      * a CleanContextRunner (decouples from OpenClaw runtime).
      */
@@ -211,6 +219,7 @@ export async function extractL1Memories(params: {
       promptMode: options.promptMode,
       memoryPrompt: options.memoryPrompt,
       traceContext: { teamId, userId, agentId, sessionId },
+      llmTimeoutMs: options.llmTimeoutMs,
       llmRunner: options.llmRunner,
     });
     scenes = outcome.scenes;
@@ -341,6 +350,7 @@ export async function extractL1Memories(params: {
         embeddingService: options.embeddingService,
         conflictRecallTopK: options.conflictRecallTopK,
         embeddingTimeoutMs: options.embeddingTimeoutMs,
+        llmTimeoutMs: options.llmTimeoutMs,
         llmRunner: options.llmRunner,
         traceContext: { teamId, userId, agentId, sessionId },
         ...(teamId || userId || agentId || sessionId || taskId ? { filter: { teamId, userId, agentId, sessionId, taskId } } : {}),
@@ -509,10 +519,12 @@ async function callLlmExtraction(params: {
   memoryPrompt?: ResolvedMemoryPrompt;
   /** Host-neutral LLM runner — when provided, used instead of CleanContextRunner. */
   llmRunner?: LLMRunner;
+  /** LLM timeout for this call (milliseconds); undefined keeps the 180_000 default. */
+  llmTimeoutMs?: number;
   /** langfuse 上报身份四元组（team/user/agent/session）。 */
   traceContext?: TraceContext;
 }): Promise<ParseExtractionOutcome> {
-  const { newMessages, backgroundMessages, previousSceneName, config, logger, model, promptMode = "chat", memoryPrompt, llmRunner, traceContext } = params;
+  const { newMessages, backgroundMessages, previousSceneName, config, logger, model, promptMode = "chat", memoryPrompt, llmRunner, llmTimeoutMs, traceContext } = params;
 
   const systemPrompt = composeMemorySystemPrompt(getExtractMemoriesSystemPrompt(promptMode), memoryPrompt);
   const userPrompt = formatExtractionPrompt({
@@ -528,6 +540,11 @@ async function callLlmExtraction(params: {
 
   let result: string;
 
+  // One computed budget for both host-neutral and OpenClaw runner paths:
+  // caller override (cfg.llm.timeoutMs from the pipeline factory) or the
+  // historical 180_000 default.
+  const timeoutMs = llmTimeoutMs ?? 180_000;
+
   // langfuse trace 语义：让此次 L1 抽取在 UI 有稳定 name / 顶级 user/session 列
   // / 可筛选 tags。避免所有记忆抽取都显示为 Unnamed trace。
   const traceParams = buildTraceParams("memory.l1-extract", traceContext);
@@ -538,7 +555,7 @@ async function callLlmExtraction(params: {
       prompt: userPrompt,
       systemPrompt,
       taskId: "l1-extraction",
-      timeoutMs: 180_000,
+      timeoutMs,
       ...traceParams,
     });
   } else {
@@ -554,7 +571,7 @@ async function callLlmExtraction(params: {
       prompt: userPrompt,
       systemPrompt,
       taskId: "l1-extraction",
-      timeoutMs: 180_000,
+      timeoutMs,
       ...traceParams,
     });
   }

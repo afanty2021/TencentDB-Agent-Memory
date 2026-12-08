@@ -68,6 +68,8 @@ export async function batchDedup(params: {
   conflictRecallTopK?: number;
   /** Override embedding timeout for capture-path calls (milliseconds) */
   embeddingTimeoutMs?: number;
+  /** Override LLM timeout for the batch judgment call (milliseconds); undefined keeps 180_000. */
+  llmTimeoutMs?: number;
   /** Host-neutral LLM runner — when provided, used instead of CleanContextRunner. */
   llmRunner?: LLMRunner;
   /** Isolation filter applied to candidate recall so dedup never crosses tenants. */
@@ -75,7 +77,7 @@ export async function batchDedup(params: {
   /** langfuse 上报身份四元组（team/user/agent/session），透传给 llmRunner。 */
   traceContext?: TraceContext;
 }): Promise<DedupDecision[]> {
-  const { memories, config, logger, model, promptMode = "chat", vectorStore, embeddingService, llmRunner, filter, traceContext } = params;
+  const { memories, config, logger, model, promptMode = "chat", vectorStore, embeddingService, llmTimeoutMs, llmRunner, filter, traceContext } = params;
   const topK = params.conflictRecallTopK ?? 5;
 
   if (memories.length === 0) {
@@ -131,7 +133,7 @@ export async function batchDedup(params: {
   }
 
   // Phase 2: Batch LLM judgment
-  return runLlmJudgment(matches, memories, config, logger, model, promptMode, llmRunner, traceContext);
+  return runLlmJudgment(matches, memories, config, logger, model, promptMode, llmRunner, traceContext, llmTimeoutMs);
 }
 
 /**
@@ -146,6 +148,7 @@ async function runLlmJudgment(
   promptMode: MemoryPromptMode,
   llmRunner?: LLMRunner,
   traceContext?: TraceContext,
+  llmTimeoutMs?: number,
 ): Promise<DedupDecision[]> {
   logger?.debug?.(`${TAG} Running batch conflict detection for ${memories.length} memories (promptMode=${promptMode})`);
 
@@ -153,6 +156,10 @@ async function runLlmJudgment(
     const userPrompt = formatBatchConflictPrompt(matches);
     const systemPrompt = getConflictDetectionSystemPrompt(promptMode);
     let result: string;
+
+    // One computed budget for both host-neutral and OpenClaw runner paths
+    // (caller override or the historical 180_000 default).
+    const timeoutMs = llmTimeoutMs ?? 180_000;
 
     // langfuse trace 语义：见 l1-extractor.ts 里的说明。dedup 是 L1 的子步骤，
     // 用独立 name 便于在 UI 上区分 "抽取阶段" vs "去重判定阶段"。
@@ -164,7 +171,7 @@ async function runLlmJudgment(
         prompt: userPrompt,
         systemPrompt,
         taskId: "l1-conflict-detection",
-        timeoutMs: 180_000,
+        timeoutMs,
         ...traceParams,
       });
     } else {
@@ -180,7 +187,7 @@ async function runLlmJudgment(
         prompt: userPrompt,
         systemPrompt,
         taskId: "l1-conflict-detection",
-        timeoutMs: 180_000,
+        timeoutMs,
         ...traceParams,
       });
     }

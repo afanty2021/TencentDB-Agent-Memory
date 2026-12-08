@@ -672,6 +672,7 @@ export function createL1Runner(opts: {
             embeddingService,
             conflictRecallTopK: cfg.embedding.conflictRecallTopK,
             embeddingTimeoutMs: cfg.embedding.captureTimeoutMs ?? cfg.embedding.timeoutMs,
+            llmTimeoutMs: cfg.llm.timeoutMs,
             llmRunner,
           },
           logger,

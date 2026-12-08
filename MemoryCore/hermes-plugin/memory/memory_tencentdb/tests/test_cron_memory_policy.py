@@ -14,6 +14,9 @@ prefetch shaping (persona compression + scene-block hint).
 The ``memory_write`` kwarg must stay an explicit KEYWORD_ONLY sync_turn
 parameter: Hermes forwards it only when the provider signature names it.
 Tests use mocks for the supervisor / client (same style as the identity suite).
+
+Fixture labels are synthetic (``teacher-*``): real teacher ids never go into this public
+repo — neither in fixtures nor in commit messages (2026-12-08 review I-3 / D1).
 """
 
 from __future__ import annotations
@@ -114,12 +117,12 @@ class TestSyncTurnMemoryWritePolicy:
 
         provider.sync_turn(
             "[CRON HINT …] 缺书自动补搜任务书……", "本周产出：3 份教案",
-            session_id="s1", memory_write={"mode": "output_only", "label": "[cron] 教师周报-wendy"},
+            session_id="s1", memory_write={"mode": "output_only", "label": "[cron] 教师周报-teacher-f"},
         )
         _wait_sync_done(client)
 
         messages = client.conversation_add.call_args.kwargs["messages"]
-        assert messages[0]["content"] == "[cron] 教师周报-wendy"
+        assert messages[0]["content"] == "[cron] 教师周报-teacher-f"
         assert messages[1]["content"] == "本周产出：3 份教案"
 
     def test_mode_output_only_without_label_defaults(self, _capture):
