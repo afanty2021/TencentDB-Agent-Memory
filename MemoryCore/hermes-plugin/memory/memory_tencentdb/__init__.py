@@ -126,9 +126,12 @@ def _normalize_user_id(raw: Any) -> Optional[str]:
 _PERSONA_MAX_CHARS = 6000
 _SCENE_HINT_MAX_CHARS = 4500
 # A scene name must share at least this many character bigrams with the query
-# before its body is worth injecting — cron turns reach their scene through the
-# dedicated memory_query; random human asks stay below the bar.
-_SCENE_HINT_MIN_BIGRAMS = 2
+# before its body is worth injecting. Raised 2 → 3 by owner ruling D4, option B
+# (2026-12-08): at 2, everyday-word pairings inside a human ask ("缺书"+"补搜",
+# "平台"+"简报") cleared the bar and inlined an operations scene block into a
+# random human turn. The bar is calibrated for cron queries written against the
+# scene catalog; a two-word mention is not a scene ask.
+_SCENE_HINT_MIN_BIGRAMS = 3
 
 _SCENE_NAV_HEADING_RE = re.compile(r"(?m)^#{1,6}[ \t]*[^\n]*Scene[ \t]*Navigation[^\n]*$")
 _ANY_H1_H2_RE = re.compile(r"(?m)^#{1,2}[ \t]")
@@ -157,7 +160,10 @@ def compress_persona(text: str) -> str:
 
 def _scene_bigrams(s: str) -> set:
     """Character bigrams of a scene name / query, ignoring separators and extension."""
-    cleaned = re.sub(r"[\s\-.md/_]+", "", s or "")
+    # Strip the ``.md`` suffix FIRST (review M-7): folding m/d into the separator
+    # class deleted those letters everywhere, mangling e.g. "meds.md" → "es".
+    base = re.sub(r"\.md$", "", (s or "").strip())
+    cleaned = re.sub(r"[\s\-./_]+", "", base)
     return {cleaned[i:i + 2] for i in range(len(cleaned) - 1)} if len(cleaned) >= 2 else set()
 
 

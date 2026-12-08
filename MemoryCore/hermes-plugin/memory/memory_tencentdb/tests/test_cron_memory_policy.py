@@ -15,6 +15,12 @@ The ``memory_write`` kwarg must stay an explicit KEYWORD_ONLY sync_turn
 parameter: Hermes forwards it only when the provider signature names it.
 Tests use mocks for the supervisor / client (same style as the identity suite).
 
+2026-12-08 owner ruling D4 (option B): the scene gate rises to **3** shared
+bigrams so everyday-word pairings in human asks stay below the bar; the
+``.md`` suffix is stripped before separator splitting (review M-7); prefetch-
+level wiring nails added so mutating the injection site itself goes red
+(review M-4), with literal-range assertions on both length budgets (M-5).
+
 Fixture labels are synthetic (``teacher-*``): real teacher ids never go into this public
 repo — neither in fixtures nor in commit messages (2026-12-08 review I-3 / D1).
 """
@@ -22,6 +28,7 @@ repo — neither in fixtures nor in commit messages (2026-12-08 review I-3 / D1)
 from __future__ import annotations
 
 import inspect
+import re
 import threading
 from unittest.mock import MagicMock
 
@@ -30,6 +37,7 @@ import pytest
 from plugins.memory.memory_tencentdb import (
     MemoryTencentdbProvider,
     _PERSONA_MAX_CHARS,
+    _scene_bigrams,
     compress_persona,
     pick_scene_for_query,
 )
@@ -188,6 +196,13 @@ class TestCompressPersona:
         assert len(out) <= _PERSONA_MAX_CHARS + 60
         assert out.startswith("# Persona")
 
+    def test_length_cap_holds_at_literal_bounds(self):
+        """M-5: the 6000 cap is nailed by literal bounds, not self-comparison —
+        mutating _PERSONA_MAX_CHARS in either direction goes red."""
+        persona = "# Persona\n\n" + ("很长的一行。" * 2000)  # 14 000 chars, no index
+        out = compress_persona(persona)
+        assert 6000 < len(out) <= 6100
+
     def test_empty_persona_stays_empty(self):
         assert compress_persona("") == ""
 
@@ -208,8 +223,14 @@ class TestPickSceneForQuery:
         "微信文章-抓取入库流程.md",
     ]
 
-    def test_missing_book_query_picks_the_book_scene(self):
-        assert pick_scene_for_query("Z-Library 缺书 补搜 入库", self.SCENES) == "图书检索-缺书监控与补搜策略.md"
+    def test_scene_name_query_picks_the_book_scene(self):
+        # "缺书监控" shares exactly 3 bigrams with the book scene — the new bar.
+        assert pick_scene_for_query("缺书监控", self.SCENES) == "图书检索-缺书监控与补搜策略.md"
+
+    def test_everyday_word_pairing_stays_below_the_bar(self):
+        """D4 (option B): a human ask pairing two everyday words ("缺书"+"补搜")
+        used to clear the old bar of 2 and inline an operations block — now None."""
+        assert pick_scene_for_query("Z-Library 缺书 补搜 入库", self.SCENES) is None
 
     def test_brief_query_picks_the_brief_scene(self):
         assert pick_scene_for_query("师训平台 活跃教师 登录 学习时长 解读", self.SCENES) == "师训平台-每日简报与活跃解读.md"
@@ -220,3 +241,65 @@ class TestPickSceneForQuery:
     def test_empty_scenes_or_query_picks_nothing(self):
         assert pick_scene_for_query("缺书 补搜", []) is None
         assert pick_scene_for_query("", self.SCENES) is None
+
+
+class TestSceneBigramsSuffixHandling:
+    r"""M-7: ``.md`` is stripped as a suffix FIRST — the old separator class
+    ``[\s\-.md/_]+`` also deleted the LETTERS m/d, mangling "meds.md" → "es"."""
+
+    def test_md_suffix_is_not_bigram_relevant(self):
+        assert _scene_bigrams("meds.md") == _scene_bigrams("meds")
+        assert _scene_bigrams("classroom-management.md") == _scene_bigrams("classroom-management")
+
+    def test_letters_m_and_d_stay_in_the_bigrams(self):
+        assert _scene_bigrams("meds") == {"me", "ed", "ds"}
+
+
+# ---------------------------------------------------------------------------
+# prefetch shaping: the wiring itself (review M-4 — function-level tests above
+# stayed green when the injection site was mutated)
+# ---------------------------------------------------------------------------
+
+_PERSONA = _DOCTRINE + _SCENE_INDEX
+_WIRING_SCENES = [
+    "scene_blocks/图书检索-缺书监控与补搜策略.md",
+    "scene_blocks/师训平台-每日简报与活跃解读.md",
+]
+
+
+class TestPrefetchSceneWiring:
+    def _wire_client(self, provider, scene_body: str = "") -> MagicMock:
+        client = provider._fake.client
+        client._timeout = 5
+        client.atomic_search.return_value = {"code": 0, "data": {"items": []}}
+        client.core_read.return_value = {"code": 0, "data": {"content": _PERSONA}}
+        client.scenario_ls.return_value = {
+            "code": 0,
+            "data": {"entries": [{"path": p} for p in _WIRING_SCENES]},
+        }
+        client.scenario_read.return_value = {"code": 0, "data": {"content": scene_body}}
+        client.scenario_read.reset_mock()
+        return client
+
+    def test_hit_injects_scene_block_over_compressed_persona(self, _capture):
+        provider, client = _capture
+        self._wire_client(provider, scene_body="补" * 5000)
+
+        out = provider.prefetch("师训平台 每日简报 活跃解读", session_id="s1")
+
+        assert "<scene-block>" in out
+        # the persona must arrive COMPRESSED at the injection site: the inlined
+        # index is gone even though the store-side text still has it
+        assert "Scene Navigation" not in out.split("<scene-block>")[0]
+        # literal budget range (M-5): 5000-char body trimmed into the 4500 slot
+        m = re.search(r"<scene-block>\n(.*)\n</scene-block>", out, re.S)
+        assert m and 4400 < len(m.group(1)) <= 4600
+
+    def test_below_the_bar_query_skips_the_read(self, _capture):
+        provider, client = _capture
+        self._wire_client(provider, scene_body="补" * 5000)
+
+        out = provider.prefetch("Z-Library 缺书 补搜 入库", session_id="s1")
+
+        assert "<scene-block>" not in out
+        client.scenario_read.assert_not_called()
