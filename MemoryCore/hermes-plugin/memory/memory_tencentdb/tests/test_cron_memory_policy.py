@@ -15,11 +15,20 @@ The ``memory_write`` kwarg must stay an explicit KEYWORD_ONLY sync_turn
 parameter: Hermes forwards it only when the provider signature names it.
 Tests use mocks for the supervisor / client (same style as the identity suite).
 
-2026-12-08 owner ruling D4 (option B): the scene gate rises to **3** shared
-bigrams so everyday-word pairings in human asks stay below the bar; the
+2026-12-08 owner ruling D4 (option B): the scene gate rose to **3** shared
+bigrams so everyday-word pairings in human asks stayed below the bar; the
 ``.md`` suffix is stripped before separator splitting (review M-7); prefetch-
 level wiring nails added so mutating the injection site itself goes red
 (review M-4), with literal-range assertions on both length budgets (M-5).
+
+2026-12-09 owner project D-C: bare 4-char compounds ("师训平台", "每日简报",
+"缺书监控") are 3 bigrams BY CONSTRUCTION, so bigram counting could never
+reject them (rereview N-11: all three were live HITs). The gate is now
+FRAGMENT semantics — shared bigrams must come from ≥2 different query
+fragments (whitespace/punctuation bounded mentions), with a whole-title
+exception for a single fragment quoting ≥half of a scene name ≥8 chars long.
+Accepted residual: casual asks naming two scene words in separate fragments
+("缺书 补搜") do hit — the compound-word class was the owner's complaint.
 
 Fixture labels are synthetic (``teacher-*``): real teacher ids never go into this public
 repo — neither in fixtures nor in commit messages (2026-12-08 review I-3 / D1).
@@ -233,14 +242,36 @@ class TestPickSceneForQuery:
         "微信文章-抓取入库流程.md",
     ]
 
-    def test_scene_name_query_picks_the_book_scene(self):
-        # "缺书监控" shares exactly 3 bigrams with the book scene — the new bar.
-        assert pick_scene_for_query("缺书监控", self.SCENES) == "图书检索-缺书监控与补搜策略.md"
+    def test_bare_compound_words_stay_below_the_bar(self):
+        """D-C (2026-12-09): a bare 4-char compound is ONE fragment — it shares 3
+        bigrams by construction, so the old bigram-count gate could never reject
+        it (rereview N-11: all three were live HITs). Fragment semantics reject it."""
+        for q in ("师训平台是什么", "每日简报怎么写", "缺书监控"):
+            assert pick_scene_for_query(q, self.SCENES) is None, q
 
-    def test_everyday_word_pairing_stays_below_the_bar(self):
-        """D4 (option B): a human ask pairing two everyday words ("缺书"+"补搜")
-        used to clear the old bar of 2 and inline an operations block — now None."""
-        assert pick_scene_for_query("Z-Library 缺书 补搜 入库", self.SCENES) is None
+    def test_two_fragment_mentions_hit(self):
+        """The new lower bound: two separate mentions of the scene's words.
+        "缺书监控 补搜" = 2 fragments → hit; "缺书监控" alone stays out."""
+        assert pick_scene_for_query("缺书监控 补搜", self.SCENES) == "图书检索-缺书监控与补搜策略.md"
+
+    def test_whole_title_typed_as_one_run_hits(self):
+        """Owner ruling: a single fragment quoting ≥half of a long title IS the
+        title itself ("查缺书监控补搜策略" = 6/12 bigrams = the 0.5 bar exactly)."""
+        assert pick_scene_for_query("查缺书监控补搜策略", self.SCENES) == "图书检索-缺书监控与补搜策略.md"
+        assert pick_scene_for_query("看看师训平台每日简报活跃解读", self.SCENES) == "师训平台-每日简报与活跃解读.md"
+
+    def test_partial_title_below_quote_ratio_stays_out(self):
+        # "缺书监控策略" = 缺书,书监,监控,策略 = 4/12 ≈ 0.33 < 0.5 — the mutation
+        # discriminator for _SCENE_TITLE_QUOTE_RATIO (0.3 would wrongly hit).
+        assert pick_scene_for_query("缺书监控策略", self.SCENES) is None
+
+    def test_short_scene_names_do_not_get_the_quote_exception(self):
+        # "师训平台.md" cleans to 4 chars — without the ≥8-char guard the quote
+        # exception would fire on ANY query containing the platform name.
+        short = ["师训平台.md"]
+        assert pick_scene_for_query("师训平台是什么", short) is None
+        # two separate mentions still work on a short name
+        assert pick_scene_for_query("师训平台 平台是什么", short) == "师训平台.md"
 
     def test_brief_query_picks_the_brief_scene(self):
         assert pick_scene_for_query("师训平台 活跃教师 登录 学习时长 解读", self.SCENES) == "师训平台-每日简报与活跃解读.md"
@@ -309,7 +340,9 @@ class TestPrefetchSceneWiring:
         provider, client = _capture
         self._wire_client(provider, scene_body="补" * 5000)
 
-        out = provider.prefetch("Z-Library 缺书 补搜 入库", session_id="s1")
+        # a bare compound word = one fragment: below both the fragment bar and
+        # the title-quote bar (3/12 = 0.25) — no scenario_read may fire
+        out = provider.prefetch("缺书监控", session_id="s1")
 
         assert "<scene-block>" not in out
         client.scenario_read.assert_not_called()

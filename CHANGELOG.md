@@ -11,6 +11,27 @@
 
 ## [未发布]
 
+### 🚪 场景闸换语义：不相邻片段 + 整题名例外（2026-12-08/09）
+
+预取（prefetch）的场景命中闸决定把哪个场景块以 `<scene-block>` 注入回合。
+旧形态是「查询 ∩ 场景名的清洗双字 ≥ N」的集合计数，两笔所有者裁定先后重塑：
+
+- **D4（12-08，选 B）**：阈值 2 → **3**。日常词配对（「缺书」+「补搜」、
+  「平台」+「简报」）会把运营场景块注进随手的人类回合；cron `memory_query`
+  已随裁定校准。残余当场留账：单个四字复合词自身就是 3 双字，计数维度杀不掉。
+- **D-C（12-09，单独立项）**：**换计分维度**——查询按空白/CJK 标点切片段
+  （`_query_fragments`），命中的双字须来自 **≥2 个不同片段**；另设**整题名连写例外**
+  （单片段引用 ≥0.5 场景名双字、名 ≥8 字）。「师训平台是什么」「每日简报怎么写」
+  「缺书监控」三类复合词从 live HIT 变 None；两个 live cron 查询原词照常命中，
+  jobs.json 不动。变异账 4 杀 0 幸存、离线新旧语义矩阵（主库 11 场景 + lt-tutor
+  六用户库零回归）随
+  `docs/plans/2026-12-09-scene-gate-fragment-semantics.md` 归档。
+
+实现集中在 `hermes-plugin/memory/memory_tencentdb/__init__.py`（常量区 +
+`_clean_scene_name` / `_query_fragments` / `_scene_match_score` /
+`pick_scene_for_query`）；prefetch 接线、4500 截断、异常吞噬与
+`memory_tencentdb_read_scene`（不过闸）均不变。
+
 ### 📉 可观测性降噪（2026-12-03）
 
 宿主插件对 `/health` 的周期探针与 TCP 短连接日志长期占据无轮转的

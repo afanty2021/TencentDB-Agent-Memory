@@ -125,13 +125,19 @@ def _normalize_user_id(raw: Any) -> Optional[str]:
 
 _PERSONA_MAX_CHARS = 6000
 _SCENE_HINT_MAX_CHARS = 4500
-# A scene name must share at least this many character bigrams with the query
-# before its body is worth injecting. Raised 2 → 3 by owner ruling D4, option B
-# (2026-12-08): at 2, everyday-word pairings inside a human ask ("缺书"+"补搜",
-# "平台"+"简报") cleared the bar and inlined an operations scene block into a
-# random human turn. The bar is calibrated for cron queries written against the
-# scene catalog; a two-word mention is not a scene ask.
-_SCENE_HINT_MIN_BIGRAMS = 3
+# Scene-gate evolution: the bar started as "≥2 shared character bigrams" and was
+# raised to 3 by owner ruling D4 option B (2026-12-08) — everyday-word pairings
+# ("缺书"+"补搜", "平台"+"简报") still cleared a bare set-intersection count and
+# inlined an operations scene block into random human turns. Owner project D-C
+# (2026-12-09) rebuilt the semantics: a bare 4-char compound ("师训平台",
+# "每日简报", "缺书监控") is 3 bigrams by construction, so counting bigrams from
+# anywhere in the query can never reject it. The gate now requires the shared
+# bigrams to come from ≥2 DIFFERENT query fragments (whitespace/punctuation
+# bounded mentions), with a whole-title exception for a single fragment quoting
+# ≥half of a long scene name ("查缺书监控补搜策略" typed as one run).
+_SCENE_HINT_MIN_FRAGMENTS = 2
+_SCENE_TITLE_QUOTE_RATIO = 0.5
+_SCENE_TITLE_QUOTE_MIN_CHARS = 8
 
 _SCENE_NAV_HEADING_RE = re.compile(r"(?m)^#{1,6}[ \t]*[^\n]*Scene[ \t]*Navigation[^\n]*$")
 _ANY_H1_H2_RE = re.compile(r"(?m)^#{1,2}[ \t]")
@@ -158,30 +164,84 @@ def compress_persona(text: str) -> str:
     return text
 
 
+def _clean_scene_name(s: str) -> str:
+    """Scene-name cleaning shared by bigram extraction and the title-quote guard.
+
+    Strip the ``.md`` suffix FIRST (review M-7): folding m/d into the separator
+    class deleted those letters everywhere, mangling e.g. "meds.md" → "es".
+    """
+    base = re.sub(r"\.md$", "", (s or "").strip())
+    return re.sub(r"[\s\-./_]+", "", base)
+
+
 def _scene_bigrams(s: str) -> set:
     """Character bigrams of a scene name / query, ignoring separators and extension."""
-    # Strip the ``.md`` suffix FIRST (review M-7): folding m/d into the separator
-    # class deleted those letters everywhere, mangling e.g. "meds.md" → "es".
-    base = re.sub(r"\.md$", "", (s or "").strip())
-    cleaned = re.sub(r"[\s\-./_]+", "", base)
+    cleaned = _clean_scene_name(s)
     return {cleaned[i:i + 2] for i in range(len(cleaned) - 1)} if len(cleaned) >= 2 else set()
 
 
-def pick_scene_for_query(query: str, scene_paths: List[str]) -> Optional[str]:
-    """The scene block whose NAME shares the most character bigrams with the query.
+# One fragment = one "mention": bounded by whitespace and CJK/ASCII punctuation.
+# A contiguous run counts once no matter how many scene-name bigrams it happens
+# to contain — that is the whole point of the D-C fragment semantics.
+_FRAGMENT_SPLIT_RE = re.compile(
+    r"[\s，。、,.！!？?；;：:（）()【】\[\]{}<>《》“”‘’\"'…—·\n\r]+")
 
-    Returns ``None`` when no name clears ``_SCENE_HINT_MIN_BIGRAMS`` — the common
-    case for human asks that have nothing to do with any cataloged scene.
+
+def _query_fragments(query: str) -> List[str]:
+    return [f for f in _FRAGMENT_SPLIT_RE.split((query or "").strip()) if f]
+
+
+def _scene_match_score(fragments: List[str], name_bigrams: set) -> tuple:
+    """(how many distinct fragments contain ≥1 scene-name bigram,
+    best single-fragment coverage of the scene name's bigrams)."""
+    frag_hits = 0
+    best_cov = 0.0
+    total = max(len(name_bigrams), 1)
+    for frag in fragments:
+        fb = _scene_bigrams(frag)
+        if not fb:
+            continue
+        matched = len(fb & name_bigrams)
+        if matched:
+            frag_hits += 1
+            best_cov = max(best_cov, matched / total)
+    return frag_hits, best_cov
+
+
+def pick_scene_for_query(query: str, scene_paths: List[str]) -> Optional[str]:
+    """The scene block the query actually points at, under the D-C (2026-12-09)
+    fragment semantics. A name qualifies when either:
+
+    - the shared bigrams come from ≥ ``_SCENE_HINT_MIN_FRAGMENTS`` different
+      query fragments — two separate mentions; a bare compound word like
+      "师训平台" is one fragment and never qualifies, or
+    - a single fragment quotes ≥ ``_SCENE_TITLE_QUOTE_RATIO`` of a scene name
+      at least ``_SCENE_TITLE_QUOTE_MIN_CHARS`` long — the whole title typed
+      as one run ("查缺书监控补搜策略").
+
+    Returns ``None`` when nothing qualifies — the common case for human asks
+    that have nothing to do with any cataloged scene. Ties keep the earliest
+    scene (strict-improvement comparison).
     """
-    q = _scene_bigrams(query)
-    if not q:
+    fragments = _query_fragments(query)
+    if not fragments:
         return None
     best: Optional[str] = None
-    best_hits = _SCENE_HINT_MIN_BIGRAMS - 1
+    best_key = (0, 0, 0.0)
     for path in scene_paths or []:
-        hits = len(q & _scene_bigrams(path))
-        if hits > best_hits:
-            best, best_hits = path, hits
+        name_bigrams = _scene_bigrams(path)
+        if not name_bigrams:
+            continue
+        frag_hits, cov = _scene_match_score(fragments, name_bigrams)
+        qualified = frag_hits >= _SCENE_HINT_MIN_FRAGMENTS or (
+            frag_hits >= 1
+            and len(_clean_scene_name(path)) >= _SCENE_TITLE_QUOTE_MIN_CHARS
+            and cov >= _SCENE_TITLE_QUOTE_RATIO)
+        if not qualified:
+            continue
+        key = (1, frag_hits, cov)
+        if key > best_key:
+            best, best_key = path, key
     return best
 
 
