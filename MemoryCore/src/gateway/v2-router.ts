@@ -105,6 +105,16 @@ import { buildProfileIsolationScope, buildProfileStableId, DEFAULT_PROFILE_SCOPE
 const TAG = "[tdai-gateway][v2]";
 const V2_PREFIX = "/v2";
 
+// conversation/add 对 ensureChatMemoryAsset 的失败采用降级策略（见
+// handleConversationAdd 内注释）：只告警不阻塞，下次调用自动重试。对持续
+// 缺失的 (team, agent)，每次重试都 WARN 会刷屏（live 上 team=default
+// agent=default 每笔 L0 写入一行，2026-12-06 日志巡检第 1 项噪音）。这里
+// 按 (team, agent) 记「已告警」：首次失败 WARN，之后同键降 DEBUG；ensure
+// 成功即清除标记，使「成功后再失败」的新一轮失败仍能 WARN 一次。容量帽
+// 与 metadata-service 的 ensuredChatMemoryAssets 同款 LRU 式淘汰。
+const CHAT_MEMORY_WARN_CACHE_SIZE = 4096;
+const chatMemoryEnsureWarned = new Map<string, true>();
+
 /**
  * /v3 是 L0–L3 数据面接口的"严格 isolation 版本"：
  *
@@ -849,19 +859,32 @@ async function handleConversationAdd(body: unknown, auth: V2AuthContext, request
   // 自动登记 chat_memory 资产（team+agent 粒度）并绑定到 agent。首次触发
   // 会 create asset + append 绑定；后续同 (team, agent) 走进程内 LRU 短路。
   // 失败降级：只打 warn，不阻塞 conversation 写入 —— 记忆数据的可用性优先
-  // 于资产登记的一致性（asset 登记失败时下次调用会自动重试）。
+  // 于资产登记的一致性（asset 登记失败时下次调用会自动重试）。重试语义
+  // 保持不变（每次都调 ensure），只对日志降噪：同 (team, agent) 首次失败
+  // WARN，之后降 DEBUG；成功即清除已告警标记（见 chatMemoryEnsureWarned）。
   if (deps.getMetadataService && iso?.teamId && iso?.agentId) {
+    const warnKey = `${iso.teamId}:${iso.agentId}`;
     try {
       const metaSvc = await deps.getMetadataService(auth.serviceId);
       await metaSvc.ensureChatMemoryAsset({
         team_id: iso.teamId,
         agent_id: iso.agentId,
       });
+      chatMemoryEnsureWarned.delete(warnKey);
     } catch (err) {
-      deps.logger.warn(
+      const msg =
         `${TAG} ensureChatMemoryAsset failed (team=${iso.teamId} agent=${iso.agentId}): ` +
-        `${err instanceof Error ? err.message : String(err)}`,
-      );
+        `${err instanceof Error ? err.message : String(err)}`;
+      if (chatMemoryEnsureWarned.has(warnKey)) {
+        deps.logger.debug?.(msg);
+      } else {
+        deps.logger.warn(msg);
+        if (chatMemoryEnsureWarned.size >= CHAT_MEMORY_WARN_CACHE_SIZE) {
+          const oldest = chatMemoryEnsureWarned.keys().next().value;
+          if (oldest !== undefined) chatMemoryEnsureWarned.delete(oldest);
+        }
+        chatMemoryEnsureWarned.set(warnKey, true);
+      }
     }
   }
 
