@@ -100,6 +100,7 @@ class FakeSupervisor:
         self.is_running_calls = 0
         self.is_process_alive_calls = 0
         self.shutdown_calls = 0
+        self.soft_release_calls = 0
 
     def is_running(self) -> bool:
         self.is_running_calls += 1
@@ -121,6 +122,12 @@ class FakeSupervisor:
         self.shutdown_calls += 1
         self.alive = False
         self.healthy = False
+
+    def soft_release(self) -> None:
+        # 2026-12-28 合同：软释放不杀网关、不改 alive/healthy —— 网关是
+        # 进程级共享设施，provider.shutdown()（软释放）后下一个 provider
+        # 实例要能直接复用它。
+        self.soft_release_calls += 1
 
 
 def _wait_until(predicate, *, timeout: float = 3.0, interval: float = 0.02) -> bool:
@@ -451,3 +458,23 @@ def test_shutdown_is_idempotent(provider_with_fake_supervisor):
     provider = provider_with_fake_supervisor
     provider.shutdown()
     provider.shutdown()  # must not raise
+
+
+def test_shutdown_soft_releases_gateway_and_keeps_it_alive(provider_with_fake_supervisor):
+    """2026-12-28 合同：软释放调 soft_release() 而非 shutdown()，且不改 alive/healthy。
+
+    网关是进程级共享设施——provider.shutdown()（agent 缓存逐出路径）后，
+    下一个 provider 实例要能复用同一个网关（is_running 快路径），而不是
+    每次逐出都 SIGTERM 它（旧合同把每条企微会话重置变成 ~2s 重拉 +
+    在途管线任务被掐）。owned 子进程的兜底收割在 supervisor 的 atexit
+    杀手，不在软释放路径。
+    """
+    provider = provider_with_fake_supervisor
+    fake = provider._fake
+    provider.shutdown()
+
+    assert fake.soft_release_calls == 1
+    assert fake.shutdown_calls == 0
+    # 网关仍然健康可复用（不翻 alive/healthy）
+    assert fake.alive is True
+    assert fake.healthy is True

@@ -1,46 +1,68 @@
-"""End-to-end tests for the "A mode" Gateway shutdown contract.
+"""End-to-end tests for the Gateway lifecycle contract (2026-12-28 rework).
 
 Background
 ----------
-When the ``memory_tencentdb`` provider runs under hermes and the Gateway
-is launched **by** the hermes process (Mode A — supervisor as parent),
-``provider.shutdown()`` used to leave the Gateway subprocess running.
-Because the supervisor spawns the Gateway with ``start_new_session=True``,
-an un-shutdown Gateway is reparented to PID 1 and survives as an orphan.
+Original "A mode" contract (until 2026-12-28): ``provider.shutdown()`` had
+to kill a supervisor-spawned Gateway, to prevent orphan accumulation and
+stale-config reuse across hermes restarts.
 
-Two concrete bugs fell out of that:
+Why it was replaced
+-------------------
+That contract bound the Gateway's lifetime to the **agent instance**, but
+the Gateway is process-shared infrastructure: under hermes,
+``provider.shutdown()`` runs on every agent-cache eviction (each WeCom
+session reset / ``/new``), so every reset paid a ~2s Gateway respawn and
+SIGTERM'd the process group with in-flight L1/L2/L3 pipeline tasks (the
+2026-12-28 live incident: a reset landed mid-L2-chunk → "Task ownership
+lost"). Since 2026-12-06 the production Gateway is in fact externally
+managed (``respawn_auth.py``), which the old contract never killed — the
+plugin-owned mode just behaved inconsistently with it.
 
-1. Orphan Gateway processes accumulate across hermes restarts.
-2. The next hermes process's ``is_running()`` health-check sees the stale
-   Gateway as healthy and *reuses it*, silently ignoring any config the
-   user rotated between restarts (e.g. a new LLM API key installed via
-   ``memory-tencentdb-ctl --hermes config llm``).
-
-The fix: ``provider.shutdown()`` now calls ``supervisor.shutdown()``.
-This test module locks that contract in.
+New contract
+------------
+  * ``provider.shutdown()`` → ``supervisor.soft_release()``: the Gateway
+    is left running; spawned children are tracked in a module-level
+    owned-registry.
+  * An ``atexit`` killer reaps owned children when the interpreter exits
+    normally — cross-process stale-config protection survives for every
+    path where atexit runs (CLI one-shots, tests, plain interpreter exit).
+  * Known boundary: the hermes daemon's graceful-shutdown funnel ends in
+    ``os._exit`` (bypasses atexit) — there the Gateway survives and the
+    next process's ``ensure_running()`` reuses it, same as an externally
+    managed Gateway. Rotating Gateway-side env/keys therefore requires an
+    explicit Gateway restart (already the documented discipline for the
+    script-owned posture).
 
 Test suite layout
 -----------------
 * :class:`GatewayShutdownLeakTest`
   Core contract tests against a fake Python HTTP Gateway. Fast (≤ a few
   seconds), no Node/pnpm/tsx dependency, safe for CI. Covers:
-    - ``test_provider_shutdown_should_stop_supervisor_gateway``
-      Supervisor-owned Gateway **must** die on provider.shutdown().
+    - ``test_soft_release_keeps_owned_gateway_alive``
+      provider.shutdown() (soft release) must NOT terminate a Gateway we
+      spawned.
+    - ``test_exit_killer_reaps_owned_gateway_at_interpreter_exit``
+      The atexit killer (invoked directly to simulate interpreter exit)
+      must SIGTERM the owned child.
     - ``test_external_gateway_is_not_killed``
       If the Gateway was already running when the provider attached
-      (``ensure_running`` returns early without spawning), shutdown must
-      **not** terminate it — we only own what we started.
-    - ``test_second_provider_does_not_reuse_stale_gateway``
-      End-to-end reproduction of the "stale LLM config" user report:
-      provider-A starts a Gateway, shuts down, provider-B starts up;
-      provider-B must not silently reuse the old Gateway.
+      (``ensure_running`` returns early without spawning), soft release
+      must not terminate it — we only own what we started.
+    - ``test_second_provider_reuses_live_gateway_in_same_process``
+      provider-A spawns a Gateway and soft-releases; provider-B must
+      reuse it (same pid / same fingerprint) instead of spawning a copy.
+    - ``test_fresh_process_gets_fresh_env_after_exit_killer``
+      After the exit killer runs (simulating the old process dying) and
+      the env key is rotated, a new provider must get a brand-new Gateway
+      with the NEW env — stale-config protection across real process
+      boundaries is preserved wherever atexit runs.
 * :class:`RealGatewayShutdownTest`
   Integration test against the actual Node Gateway under
   ``src/gateway/server.ts``. Validates graceful shutdown (SIGTERM-driven
   ``gateway.stop()`` runs, SQLite WAL is checkpointed so ``*-wal``/
-  ``*-shm`` sidecars don't leak). Skipped by default because it requires
-  a working ``pnpm``/``tsx`` toolchain and ~30s to start; opt in via
-  ``TDAI_E2E_REAL_GATEWAY=1``.
+  ``*-shm`` sidecars don't leak), now driven via the exit killer.
+  Skipped by default because it requires a working ``pnpm``/``tsx``
+  toolchain and ~30s to start; opt in via ``TDAI_E2E_REAL_GATEWAY=1``.
 
 Run directly::
 
@@ -294,6 +316,14 @@ class GatewayShutdownLeakTest(unittest.TestCase):
         self._rogue_pids: List[int] = []
 
     def tearDown(self) -> None:
+        # Soft release keeps supervisor-spawned children alive (the new
+        # contract) — sweep the owned-registry so no fake gateway outlives
+        # the test regardless of which path spawned it.
+        try:
+            from memory.memory_tencentdb import supervisor as _supervisor_module
+            _supervisor_module._kill_owned_gateways_at_exit()
+        except Exception:
+            pass
         if self._pid_file.exists():
             try:
                 pid = int(self._pid_file.read_text().strip())
@@ -336,8 +366,14 @@ class GatewayShutdownLeakTest(unittest.TestCase):
 
     # -- tests --------------------------------------------------------------
 
-    def test_provider_shutdown_should_stop_supervisor_gateway(self) -> None:
-        """A-mode contract: Gateway we started MUST die on shutdown()."""
+    def test_soft_release_keeps_owned_gateway_alive(self) -> None:
+        """2026-12-28 contract: soft release must NOT kill the Gateway we spawned.
+
+        provider.shutdown() runs on every agent-cache eviction (each WeCom
+        session reset). Killing the Gateway there turned each reset into a
+        ~2s respawn plus in-flight pipeline-task loss. The child must
+        survive the soft release; only the exit killer reaps it.
+        """
         from memory.memory_tencentdb import MemoryTencentdbProvider
 
         port = _pick_free_port()
@@ -348,18 +384,54 @@ class GatewayShutdownLeakTest(unittest.TestCase):
         })
         try:
             provider = MemoryTencentdbProvider()
-            provider.initialize(session_id="leak-test-session", user_id="tester")
+            provider.initialize(session_id="soft-release-session", user_id="tester")
 
             pid = _wait_for_pid_file(self._pid_file, timeout=8.0)
             self.assertTrue(_pid_alive(pid))
 
             provider.shutdown()
 
+            time.sleep(0.5)
+            self.assertTrue(
+                _pid_alive(pid),
+                f"Gateway pid={pid} was killed by provider.shutdown() — "
+                "soft release must leave spawned children running (the "
+                "exit killer reaps them at interpreter exit).",
+            )
+        finally:
+            _restore_env(prior)
+
+    def test_exit_killer_reaps_owned_gateway_at_interpreter_exit(self) -> None:
+        """Exit-killer contract: owned children die when the interpreter exits.
+
+        Invokes the module-level killer directly (atexit would only fire on
+        real interpreter exit, which a test cannot do) — this is the same
+        function registered via ``atexit.register`` on first spawn.
+        """
+        from memory.memory_tencentdb import MemoryTencentdbProvider
+        from memory.memory_tencentdb import supervisor as supervisor_module
+
+        port = _pick_free_port()
+        prior = _set_env({
+            "MEMORY_TENCENTDB_GATEWAY_HOST": "127.0.0.1",
+            "MEMORY_TENCENTDB_GATEWAY_PORT": str(port),
+            "MEMORY_TENCENTDB_GATEWAY_CMD": self._fake_gateway_cmd(),
+        })
+        try:
+            provider = MemoryTencentdbProvider()
+            provider.initialize(session_id="exit-killer-session", user_id="tester")
+
+            pid = _wait_for_pid_file(self._pid_file, timeout=8.0)
+            self.assertTrue(_pid_alive(pid))
+
+            # Simulate the interpreter exiting: the registered atexit hook.
+            supervisor_module._kill_owned_gateways_at_exit()
+
             died = _wait_until_dead(pid, timeout=3.0)
             self.assertTrue(
                 died,
-                f"Gateway pid={pid} still alive 3s after provider.shutdown(); "
-                "supervisor teardown did not propagate.",
+                f"Gateway pid={pid} still alive 3s after the exit killer ran; "
+                "owned-children reaping is broken.",
             )
         finally:
             _restore_env(prior)
@@ -411,15 +483,14 @@ class GatewayShutdownLeakTest(unittest.TestCase):
         finally:
             _restore_env(prior)
 
-    def test_second_provider_does_not_reuse_stale_gateway(self) -> None:
-        """Stale-config reproduction.
+    def test_second_provider_reuses_live_gateway_in_same_process(self) -> None:
+        """2026-12-28 contract: a second provider reuses the live Gateway.
 
-        Mirrors the user report: rotate ``MEMORY_TENCENTDB_LLM_API_KEY``
-        between two hermes runs. The second provider must end up with a
-        Gateway whose env has the *new* key — i.e. a brand-new process,
-        not the first provider's leftover. The fake Gateway publishes
-        ``fingerprint = sha1(api_key)[:12]`` over ``/health`` so we can
-        tell the two apart by a single HTTP call.
+        The Gateway is process-shared infrastructure. provider-A spawns it
+        and soft-releases; provider-B (same process, e.g. the next agent
+        instance after a cache eviction) must attach to the SAME listener —
+        same pid, same fingerprint — instead of spawning a duplicate
+        (which would only be possible if the old one were killed first).
         """
         from memory.memory_tencentdb import MemoryTencentdbProvider
         from memory.memory_tencentdb.client import MemoryTencentdbSdkClient
@@ -439,7 +510,7 @@ class GatewayShutdownLeakTest(unittest.TestCase):
             "MEMORY_TENCENTDB_LLM_API_KEY": "old-key-AAA",
         })
         try:
-            # --- first provider run (the "before rotation" hermes) ---
+            # --- first provider run ---
             provider_a = MemoryTencentdbProvider()
             provider_a.initialize(session_id="sess-a", user_id="tester")
             pid_a = _wait_for_pid_file(self._pid_file, timeout=8.0)
@@ -447,16 +518,82 @@ class GatewayShutdownLeakTest(unittest.TestCase):
             self.assertTrue(fp_a, "first Gateway did not publish a fingerprint")
 
             provider_a.shutdown()
+            time.sleep(0.3)
             self.assertTrue(
-                _wait_until_dead(pid_a, timeout=3.0),
-                "first Gateway still alive after provider_a.shutdown() — "
-                "stale-config bug would reappear.",
+                _pid_alive(pid_a),
+                "first Gateway died on soft release — session-reset churn "
+                "regression.",
             )
 
-            # --- user rotates the LLM key between hermes restarts ---
+            # --- second provider run (same process) reuses it ---
+            provider_b = MemoryTencentdbProvider()
+            provider_b.initialize(session_id="sess-b", user_id="tester")
+            fp_b = _health_fingerprint()
+
+            pid_now = int(self._pid_file.read_text().strip())
+            self.assertEqual(
+                pid_now, pid_a,
+                "provider_b spawned a second Gateway instead of reusing "
+                "the live one — is_running() fast path must win when the "
+                "port is served.",
+            )
+            self.assertEqual(
+                fp_b, fp_a,
+                "reused Gateway changed fingerprint without a process "
+                "restart — impossible unless a duplicate answered.",
+            )
+        finally:
+            _restore_env(prior)
+
+    def test_fresh_process_gets_fresh_env_after_exit_killer(self) -> None:
+        """Stale-config protection survives real process boundaries.
+
+        Where atexit runs (CLI one-shots, plain interpreter exits), the
+        exit killer reaps owned children — so a later process spawns a
+        brand-new Gateway that picks up rotated env. Mirrors the original
+        user report (rotate ``MEMORY_TENCENTDB_LLM_API_KEY`` between
+        hermes runs), now driven through the exit killer instead of
+        provider.shutdown(). The fake Gateway publishes
+        ``fingerprint = sha1(api_key)[:12]`` so the two instances are
+        distinguishable by a single HTTP call.
+        """
+        from memory.memory_tencentdb import MemoryTencentdbProvider
+        from memory.memory_tencentdb import supervisor as supervisor_module
+        from memory.memory_tencentdb.client import MemoryTencentdbSdkClient
+
+        port = _pick_free_port()
+
+        def _health_fingerprint() -> str:
+            client = MemoryTencentdbSdkClient(
+                base_url=f"http://127.0.0.1:{port}", timeout=2,
+            )
+            return client.health(timeout=2).get("fingerprint", "")
+
+        prior = _set_env({
+            "MEMORY_TENCENTDB_GATEWAY_HOST": "127.0.0.1",
+            "MEMORY_TENCENTDB_GATEWAY_PORT": str(port),
+            "MEMORY_TENCENTDB_GATEWAY_CMD": self._fake_gateway_cmd(),
+            "MEMORY_TENCENTDB_LLM_API_KEY": "old-key-AAA",
+        })
+        try:
+            # --- first process lifetime ---
+            provider_a = MemoryTencentdbProvider()
+            provider_a.initialize(session_id="sess-a", user_id="tester")
+            pid_a = _wait_for_pid_file(self._pid_file, timeout=8.0)
+            fp_a = _health_fingerprint()
+            self.assertTrue(fp_a, "first Gateway did not publish a fingerprint")
+
+            # --- old process exits (atexit fires) ---
+            supervisor_module._kill_owned_gateways_at_exit()
+            self.assertTrue(
+                _wait_until_dead(pid_a, timeout=3.0),
+                "exit killer failed to reap the owned Gateway.",
+            )
+
+            # --- user rotates the LLM key between process lifetimes ---
             os.environ["MEMORY_TENCENTDB_LLM_API_KEY"] = "new-key-ZZZ"
 
-            # --- second provider run (the "after rotation" hermes) ---
+            # --- second process lifetime ---
             provider_b = MemoryTencentdbProvider()
             provider_b.initialize(session_id="sess-b", user_id="tester")
             pid_b = _wait_for_pid_file(self._pid_file, timeout=8.0)
@@ -464,9 +601,8 @@ class GatewayShutdownLeakTest(unittest.TestCase):
 
             self.assertNotEqual(
                 pid_a, pid_b,
-                "provider_b reused provider_a's Gateway pid — the "
-                "orphan survived shutdown and was picked up by "
-                "is_running() (classic stale-config bug).",
+                "provider_b reused the dead process's Gateway pid — the "
+                "exit killer did not reap it.",
             )
             self.assertNotEqual(
                 fp_a, fp_b,
@@ -474,9 +610,6 @@ class GatewayShutdownLeakTest(unittest.TestCase):
                 f"fingerprint ({fp_a}); the new env never reached a "
                 "fresh process.",
             )
-
-            provider_b.shutdown()
-            self.assertTrue(_wait_until_dead(pid_b, timeout=3.0))
         finally:
             _restore_env(prior)
 
@@ -645,7 +778,13 @@ class RealGatewayShutdownTest(unittest.TestCase):
             self._gw_pgid = os.getpgid(proc.pid)
 
             t0 = time.monotonic()
-            provider.shutdown()
+            # 2026-12-28 contract: soft release no longer SIGTERMs the
+            # Gateway — the exit killer does (registered at first spawn,
+            # fires at interpreter exit). Invoke it directly to simulate
+            # that exit; this keeps the WAL/graceful-stop assertions below
+            # meaningful.
+            from memory.memory_tencentdb import supervisor as _supervisor_module
+            _supervisor_module._kill_owned_gateways_at_exit()
             elapsed = time.monotonic() - t0
 
             self.assertTrue(
@@ -666,7 +805,7 @@ class RealGatewayShutdownTest(unittest.TestCase):
             # supervisor timeout; flag long waits so regressions are loud.
             self.assertLess(
                 elapsed, 10.0,
-                f"provider.shutdown() took {elapsed:.1f}s — suspiciously "
+                f"exit killer took {elapsed:.1f}s — suspiciously "
                 "close to the SIGKILL fallback. Check gateway.stop() for "
                 "blocking work.",
             )
@@ -696,7 +835,7 @@ class RealGatewayShutdownTest(unittest.TestCase):
           1. Start a fresh real Node Gateway pointed at a temp data dir.
           2. Send several ``/capture`` calls to produce L0 data.
           3. Confirm data was actually written to disk (JSONL and/or .db).
-          4. ``provider.shutdown()`` → SIGTERM → ``gateway.stop()`` →
+          4. the exit killer (the atexit hook) → SIGTERM → ``gateway.stop()`` →
              ``core.destroy()`` → ``vectorStore.close()`` (which runs
              an implicit ``PRAGMA wal_checkpoint``).
           5. Assert the process exited **cleanly** (exit code 0 via
@@ -800,13 +939,16 @@ class RealGatewayShutdownTest(unittest.TestCase):
             db_files = sorted(self._data_dir.rglob("*.db"))
             has_sqlite = len(db_files) > 0
 
-            # ---- Step 4: SIGTERM via provider.shutdown() ----
-            # Grab a reference to the Popen *before* supervisor.shutdown()
-            # sets it to None, so we can check returncode afterwards.
+            # ---- Step 4: SIGTERM via the owned-registry exit killer ----
+            # 2026-12-28 contract: soft release no longer SIGTERMs the
+            # Gateway; the exit killer (the atexit hook) is the SIGTERM
+            # source on interpreter exit. Grab a reference to the Popen
+            # *before* the killer runs, so we can check returncode after.
             popen_ref = proc
 
             t0 = time.monotonic()
-            provider.shutdown()
+            from memory.memory_tencentdb import supervisor as _supervisor_module
+            _supervisor_module._kill_owned_gateways_at_exit()
             elapsed = time.monotonic() - t0
 
             # ---- Step 5: verify clean exit (SIGTERM handler ran) ----
@@ -851,7 +993,7 @@ class RealGatewayShutdownTest(unittest.TestCase):
             # ---- Step 6: timing ----
             self.assertLess(
                 elapsed, 10.0,
-                f"provider.shutdown() took {elapsed:.1f}s — close to the "
+                f"exit killer took {elapsed:.1f}s — close to the "
                 "SIGKILL fallback; gateway.stop() may be blocked.",
             )
 

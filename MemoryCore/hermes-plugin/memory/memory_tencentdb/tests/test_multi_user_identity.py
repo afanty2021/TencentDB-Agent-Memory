@@ -79,6 +79,10 @@ class FakeSupervisor:
         self.alive = False
         self.healthy = False
 
+    def soft_release(self) -> None:
+        # 2026-12-28 合同：软释放不杀网关、不改 alive/healthy。
+        pass
+
 
 def _wait_until(predicate, *, timeout: float = 3.0, interval: float = 0.02) -> bool:
     """Poll ``predicate`` until it returns truthy or ``timeout`` elapses."""

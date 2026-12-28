@@ -1197,9 +1197,20 @@ class MemoryTencentdbProvider(MemoryProvider):
         supervisor = self._supervisor
         if supervisor is not None:
             try:
-                supervisor.shutdown()
+                # Soft release（agent 缓存逐出 / CLI agent 重建）：不带走
+                # supervisor 认领的网关。网关是进程级共享设施（多 provider
+                # 实例、多 profile 复用同一个 :8420 监听），此前每次逐出
+                # 都 SIGTERM 它，等于每条企微 /new 类消息付出 ~2s 重拉 +
+                # 掐死在途 L1/L2/L3 管线任务（2026-12-28 实证：20:30 的
+                # reset 恰逢 L2 chunk 运行中 → ownership lost）。owned
+                # 子进程由 supervisor 的模块级 atexit 杀手在解释器正常
+                # 退出时统一收割；fork 守护进程的 os._exit 退出路径绕过
+                # atexit，网关届时存活并由下一进程 ensure_running 复用
+                # ——与 respawn 脚本托管姿态一致。网关侧 env/钥轮换仍须
+                # 显式重启网关（脚本托管时代已是如此）。
+                supervisor.soft_release()
             except Exception as e:
-                logger.debug("memory-tencentdb supervisor shutdown failed: %s", e)
+                logger.debug("memory-tencentdb supervisor soft release failed: %s", e)
 
         self._client = None
         self._gateway_available = False

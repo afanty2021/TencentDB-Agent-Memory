@@ -3,11 +3,22 @@
 On initialize(), checks if the Gateway is already running. If not, starts
 it as a subprocess and waits for /health to become available.
 
-On shutdown(), sends a flush signal and waits for clean exit.
+Lifecycle contract (2026-12-28 rework):
+  * ``soft_release()`` — the agent-eviction / CLI-rebuild path — does NOT
+    kill the Gateway. The Gateway is process-shared infrastructure and
+    spawned children are tracked in a module-level owned-registry.
+  * ``shutdown()`` — explicit operator / full-close path — still kills the
+    child we spawned.
+  * An ``atexit`` killer reaps all owned children when the interpreter
+    exits normally. Boundary: the hermes daemon's graceful-shutdown funnel
+    ends in ``os._exit`` (bypasses atexit) — there the Gateway survives
+    and the next process's ``ensure_running()`` reuses it, same posture as
+    an externally managed (script/systemd-owned) Gateway.
 """
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import logging
 import os
@@ -18,7 +29,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Dict, IO, Iterator, Optional
+from typing import Dict, IO, Iterator, List, Optional
 
 try:
     import fcntl
@@ -75,6 +86,133 @@ def _startup_singleflight(host: str, port: int) -> Iterator[None]:
                     lock_file.close()
 
 
+# ---------------------------------------------------------------------------
+# Owned-Gateway registry (process lifetime)
+#
+# Soft release (agent-cache eviction / CLI agent rebuild) must NOT kill a
+# Gateway the supervisor spawned: the Gateway is process-shared
+# infrastructure (multiple provider instances and profiles attach to the
+# same :8420 listener), and killing it on every eviction turned each
+# session reset into a ~2s respawn plus in-flight pipeline-task loss
+# (L1/L2/L3 claims die with the process group). Instead, spawned children
+# are registered here and reaped by an atexit killer when the interpreter
+# exits normally. Known boundary: the hermes daemon's graceful-shutdown
+# funnel ends in ``os._exit`` which bypasses atexit — on that path the
+# Gateway survives and the next process's ``ensure_running()`` reuses it,
+# exactly like an externally managed (script/systemd-owned) Gateway.
+# Rotating Gateway-side env/keys therefore still requires an explicit
+# Gateway restart.
+# ---------------------------------------------------------------------------
+
+
+class _OwnedGateway:
+    """Bookkeeping for one Gateway child this process spawned."""
+
+    __slots__ = ("popen", "stdout_log", "stderr_log")
+
+    def __init__(
+        self,
+        popen: "subprocess.Popen[bytes]",
+        stdout_log: Optional[IO[bytes]],
+        stderr_log: Optional[IO[bytes]],
+    ) -> None:
+        self.popen = popen
+        self.stdout_log = stdout_log
+        self.stderr_log = stderr_log
+
+
+_OWNED_GATEWAYS: List[_OwnedGateway] = []
+_OWNED_GATEWAYS_GUARD = threading.Lock()
+_EXIT_KILLER_REGISTERED = False
+
+
+def _close_log_handle(handle: Optional[IO[bytes]]) -> None:
+    if handle is not None:
+        try:
+            handle.close()
+        except Exception:
+            pass
+
+
+def _register_owned(
+    popen: "subprocess.Popen[bytes]",
+    stdout_log: Optional[IO[bytes]],
+    stderr_log: Optional[IO[bytes]],
+) -> _OwnedGateway:
+    """Track a freshly spawned Gateway child for exit-time reaping."""
+    global _EXIT_KILLER_REGISTERED
+    with _OWNED_GATEWAYS_GUARD:
+        # Drop entries for children that already exited (crash-then-respawn
+        # leaves a dead Popen behind — keeping it would only delay handle
+        # close until interpreter exit).
+        dead = [e for e in _OWNED_GATEWAYS if e.popen.poll() is not None]
+        for e in dead:
+            _OWNED_GATEWAYS.remove(e)
+        entry = _OwnedGateway(popen, stdout_log, stderr_log)
+        _OWNED_GATEWAYS.append(entry)
+        if not _EXIT_KILLER_REGISTERED:
+            atexit.register(_kill_owned_gateways_at_exit)
+            _EXIT_KILLER_REGISTERED = True
+    for e in dead:
+        _close_log_handle(e.stdout_log)
+        _close_log_handle(e.stderr_log)
+    return entry
+
+
+def _discard_owned(entry: _OwnedGateway) -> None:
+    """Remove an entry from the registry and close its log handles.
+
+    Used by the explicit ``shutdown()`` path: once we killed the child
+    ourselves the registry must not try to reap it again at exit.
+    """
+    with _OWNED_GATEWAYS_GUARD:
+        try:
+            _OWNED_GATEWAYS.remove(entry)
+        except ValueError:
+            pass
+    _close_log_handle(entry.stdout_log)
+    _close_log_handle(entry.stderr_log)
+
+
+def _kill_owned_gateways_at_exit() -> None:
+    """atexit hook: SIGTERM every Gateway this process spawned.
+
+    SIGKILL fallback after a bounded wait, mirroring ``shutdown()``.
+    Tolerant of already-dead children; never raises (an atexit handler
+    that raises gets its traceback truncated by the interpreter anyway).
+    """
+    with _OWNED_GATEWAYS_GUARD:
+        entries = list(_OWNED_GATEWAYS)
+        _OWNED_GATEWAYS.clear()
+    for entry in entries:
+        try:
+            proc = entry.popen
+            if proc.poll() is None:
+                # start_new_session=True → kill the whole process group so
+                # `pnpm -> tsx -> node` descendants do not survive the parent
+                # (same rationale as the explicit shutdown() path).
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except Exception:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    except Exception:
+                        proc.kill()
+                    try:
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        finally:
+            _close_log_handle(entry.stdout_log)
+            _close_log_handle(entry.stderr_log)
+
+
 class GatewaySupervisor:
     """Manages the memory-tencentdb Gateway sidecar lifecycle."""
 
@@ -114,6 +252,9 @@ class GatewaySupervisor:
             service_id="default",
         )
         self._process: Optional[subprocess.Popen] = None
+        # Registry entry for the child we spawned (None when we attached to
+        # an externally managed Gateway instead of spawning one).
+        self._owned_entry: Optional[_OwnedGateway] = None
         # File handles for child's stdout/stderr. Kept open for the lifetime of
         # the process so the kernel pipe buffer never fills up (otherwise the
         # Gateway's event loop would block on write() after ~64 KB of logs).
@@ -272,6 +413,13 @@ class GatewaySupervisor:
                     stderr=stderr_target,
                     start_new_session=True,
                 )
+                # Own the child for the rest of this process's lifetime: the
+                # registry (not this supervisor instance) reaps it at
+                # interpreter exit, so soft-releasing this instance must not
+                # orphan the bookkeeping.
+                self._owned_entry = _register_owned(
+                    self._process, self._stdout_log, self._stderr_log,
+                )
             except Exception as e:
                 logger.error("Failed to start memory-tencentdb Gateway: %s", e)
                 self._close_log_handles()
@@ -370,8 +518,13 @@ class GatewaySupervisor:
         return False
 
     def shutdown(self) -> None:
-        """Shut down the managed Gateway process (if we started it)."""
+        """Shut down the managed Gateway process (if we started it).
+
+        Explicit full-close path (operator action / hard teardown) — NOT the
+        agent-eviction path, which must call :meth:`soft_release` instead.
+        """
         self._shutdown_requested = True
+        entry = self._owned_entry
         if self._process is None:
             return
 
@@ -401,7 +554,42 @@ class GatewaySupervisor:
             logger.warning("Error shutting down memory-tencentdb Gateway: %s", e)
         finally:
             self._process = None
-            self._close_log_handles()
+            self._owned_entry = None
+            if entry is not None:
+                # Registry must not reap (or re-close handles for) a child we
+                # already killed here.
+                _discard_owned(entry)
+            else:
+                self._close_log_handles()
+
+    def soft_release(self) -> None:
+        """Release this supervisor WITHOUT killing the Gateway it spawned.
+
+        Called on the agent-eviction / CLI-rebuild path (provider
+        ``shutdown()``). The Gateway is process-shared infrastructure —
+        multiple provider instances and profiles attach to the same :8420
+        listener — so killing it here turned every session reset into a
+        ~2s respawn plus in-flight pipeline-task loss. Spawned children
+        stay registered in the module-level owned-registry and are reaped
+        by the atexit killer when this interpreter exits normally.
+
+        Boundary: the hermes daemon's graceful-shutdown funnel ends in
+        ``os._exit`` which bypasses atexit — there the Gateway survives and
+        the next process's ``ensure_running()`` reuses it (same posture as
+        an externally managed Gateway). Consequence: rotating Gateway-side
+        env/keys requires an explicit Gateway restart, exactly as it
+        already does for script/systemd-owned Gateways.
+        """
+        # Deliberately no kill and no handle close: the registry owns the
+        # child's bookkeeping until interpreter exit (or an explicit
+        # shutdown()). The log handles also stay open — they are the only
+        # diagnostic window into the child for the rest of this process's
+        # life, and closing our copy would buy nothing (the child holds its
+        # own dup'd fds).
+        logger.debug(
+            "memory-tencentdb Gateway left running across soft release "
+            "(owned children are reaped at interpreter exit)"
+        )
 
     @property
     def client(self) -> MemoryTencentdbSdkClient:
