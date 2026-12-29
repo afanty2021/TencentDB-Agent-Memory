@@ -1,7 +1,8 @@
 """GatewaySupervisor — manages the memory-tencentdb Gateway Node.js sidecar process.
 
-On initialize(), checks if the Gateway is already running. If not, starts
-it as a subprocess and waits for /health to become available.
+``initialize()`` probes the configured address first: a healthy Gateway
+(ours, a previous process's, or an externally managed one) is reused as-is;
+otherwise we spawn one and wait for /health.
 
 Lifecycle contract (2026-12-28 rework):
   * ``soft_release()`` — the agent-eviction / CLI-rebuild path — does NOT
@@ -100,8 +101,10 @@ def _startup_singleflight(host: str, port: int) -> Iterator[None]:
 # funnel ends in ``os._exit`` which bypasses atexit — on that path the
 # Gateway survives and the next process's ``ensure_running()`` reuses it,
 # exactly like an externally managed (script/systemd-owned) Gateway.
-# Rotating Gateway-side env/keys therefore still requires an explicit
-# Gateway restart.
+# Rotating Gateway-side env/keys/code therefore still requires an explicit
+# Gateway restart. A spawned-but-hung Gateway (alive, health failing) is
+# reclaimed by ``ensure_running()`` with a bounded SIGTERM — the only
+# in-process recovery path left under the soft-release contract.
 # ---------------------------------------------------------------------------
 
 
@@ -180,37 +183,43 @@ def _kill_owned_gateways_at_exit() -> None:
     SIGKILL fallback after a bounded wait, mirroring ``shutdown()``.
     Tolerant of already-dead children; never raises (an atexit handler
     that raises gets its traceback truncated by the interpreter anyway).
+    Re-snapshots the registry after each sweep: a daemon thread registering
+    a child concurrently with this hook (snapshot → clear → kill outside
+    the lock) must not leave it unreaped (2026-12-28 评审 N-8).
     """
-    with _OWNED_GATEWAYS_GUARD:
-        entries = list(_OWNED_GATEWAYS)
-        _OWNED_GATEWAYS.clear()
-    for entry in entries:
-        try:
-            proc = entry.popen
-            if proc.poll() is None:
-                # start_new_session=True → kill the whole process group so
-                # `pnpm -> tsx -> node` descendants do not survive the parent
-                # (same rationale as the explicit shutdown() path).
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                except Exception:
-                    proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
+    while True:
+        with _OWNED_GATEWAYS_GUARD:
+            entries = list(_OWNED_GATEWAYS)
+            _OWNED_GATEWAYS.clear()
+        if not entries:
+            return
+        for entry in entries:
+            try:
+                proc = entry.popen
+                if proc.poll() is None:
+                    # start_new_session=True → kill the whole process group so
+                    # `pnpm -> tsx -> node` descendants do not survive the parent
+                    # (same rationale as the explicit shutdown() path).
                     try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
                     except Exception:
-                        proc.kill()
+                        proc.terminate()
                     try:
-                        proc.wait(timeout=2)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-        finally:
-            _close_log_handle(entry.stdout_log)
-            _close_log_handle(entry.stderr_log)
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        except Exception:
+                            proc.kill()
+                        try:
+                            proc.wait(timeout=2)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            finally:
+                _close_log_handle(entry.stdout_log)
+                _close_log_handle(entry.stderr_log)
 
 
 class GatewaySupervisor:
@@ -348,6 +357,46 @@ class GatewaySupervisor:
             # would keep ``self._process`` pointing at the dead PID forever and
             # ``is_process_alive()`` would mislead the watchdog.
             self._reap_dead_process()
+
+            # 评审 M-5（2026-12-28）：走到这里说明健康探活已经失败。若端口占用者是
+            # **我们自己 spawn 的、活着但挂死**的子进程（活而不健），对它做一次有界
+            # SIGTERM 回收再走下方的重拉——soft_release 合同不再杀网关后，这条是
+            # owned 子进程唯一的进程内回收路径；旧合同靠逐出杀进程，新合同下只认
+            # 注册表里自己的孩子，外部（脚本/launchd 托管）网关 `self._process`
+            # 为 None，绝不碰。
+            proc = self._process
+            if proc is not None and proc.poll() is None:
+                logger.warning(
+                    "memory-tencentdb Gateway we spawned is alive but unhealthy "
+                    "(port %s); reclaiming it with a bounded SIGTERM",
+                    self._port,
+                )
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except Exception:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    logger.warning(
+                        "memory-tencentdb Gateway did not exit in 10s, sending SIGKILL"
+                    )
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    except Exception:
+                        proc.kill()
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                entry = self._owned_entry
+                self._process = None
+                self._owned_entry = None
+                if entry is not None:
+                    # 注册表不得在 exit 时再收殓已回收的孩子
+                    _discard_owned(entry)
+                else:
+                    self._close_log_handles()
 
             # Try to start the Gateway
             if not self._gateway_cmd:
@@ -577,8 +626,10 @@ class GatewaySupervisor:
         ``os._exit`` which bypasses atexit — there the Gateway survives and
         the next process's ``ensure_running()`` reuses it (same posture as
         an externally managed Gateway). Consequence: rotating Gateway-side
-        env/keys requires an explicit Gateway restart, exactly as it
-        already does for script/systemd-owned Gateways.
+        env/keys/code requires an explicit Gateway restart, exactly as it
+        already does for script/systemd-owned Gateways. The one in-process
+        recovery path that remains for a spawned-but-hung (alive, health
+        failing) Gateway is ``ensure_running()``'s bounded SIGTERM reclaim.
         """
         # Deliberately no kill and no handle close: the registry owns the
         # child's bookkeeping until interpreter exit (or an explicit

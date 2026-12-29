@@ -11,6 +11,36 @@
 
 ## [未发布]
 
+### ♻️ 网关生命周期合同重写（2026-12-28，8b7e617）与挂死回收（2026-12-29 评审批）
+
+`provider.shutdown()`（= Hermes agent 缓存逐出路径，每条企微 `/new` 类消息触发一次）
+此前对 supervisor spawn 的网关整进程组 SIGTERM：每次会话重置付出 ~2s 重拉、且掐死在途
+L1/L2/L3 管线任务（12-28 live 实证 reset 恰逢 L2 chunk 运行中 → Task ownership lost）。
+8b7e617 重写合同：`soft_release()` 只释放实例不杀子进程；spawn 的子进程登记模块级
+owned-registry，`atexit` 杀手在解释器正常退出时统一 SIGTERM→SIGKILL 收割（显式
+`shutdown()` 保留为运维全断路径并从注册表摘除已杀项）；已知边界 = fork 守护进程优雅
+退出终点 `os._exit` 绕过 atexit，网关届时存活由下一进程 `ensure_running()` 复用。
+**后果（运维可见）**：① 逐出不再回收 hung 网关——新补的 `ensure_running()` 有界
+SIGTERM 回收只覆盖「我们自己 spawn 但健康探活失败」的子进程（2026-12-29 评审 M-5）；
+② 插件拉起的网关跨守护进程重启存活，**网关侧 env / 钥 / 代码轮换都必须显式重启网关**
+（tsx 直跑检出源码，只 kickstart Hermes 吃不到新代码）；③ `GatewaySupervisor.shutdown()`
+在插件包内外零调用方，实际的全断是 respawn 脚本的 SIGTERM。三态（脚本托管 / 插件托管 /
+显式 shutdown）的排障口径见 `docs/ops-capture-policy-and-timeouts.md`「网关生命周期」。
+钉：五枚合同钉 + 新增跨进程 atexit 钉（driver 子进程干净退出、父进程断言子进程已死——
+注册行被删时五枚直调钉全绿而本钉必红，12-29 评审 I-1）+ 挂死回收钉（SIGSTOP 假网关 →
+回收换新 pid）。
+
+### 📉 ensureChatMemoryAsset 失败日志降噪（2026-12-28，da90023）
+
+`conversation/add` 每次都重试 `ensureChatMemoryAsset`（失败降级策略、不阻塞 L0 写入），
+对持续缺失的 (team, agent) 每笔写一行 WARN 刷屏（live team=default agent=default 自
+10-25 起每笔 L0 一行）。降噪：同 (team, agent) 首次失败 WARN、之后同键降 DEBUG；
+ensure 成功即清除已告警标记（成功后再失败 = 新一轮仍 WARN 一次）；容量帽 4096，
+淘汰为 **FIFO**（Map 插入序、命中不重插——2026-12-29 评审 M-7 订正旧注「LRU 式」，
+与 metadata-service 的 `ensuredChatMemoryAssets` 同为插入序淘汰）+ 帽满淘汰行为钉。
+重试语义不变。验证：12-28 22:31 自然流量实证（首败 22:15:01 WARN 恰一笔、同键再败
+降 DEBUG）。
+
 ### 🚪 场景闸换语义：不相邻片段 + 整题名例外（2026-12-08/09）
 
 预取（prefetch）的场景命中闸决定把哪个场景块以 `<scene-block>` 注入回合。
@@ -31,6 +61,11 @@
 `_clean_scene_name` / `_query_fragments` / `_scene_match_score` /
 `pick_scene_for_query`）；prefetch 接线、4500 截断、异常吞噬与
 `memory_tencentdb_read_scene`（不过闸）均不变。
+**2026-12-29 评审批补**：切分集与 `_clean_scene_name` 对齐（补全 ASCII 标点——
+「缺书-补搜」「缺书/补搜」与空格形同为两片段，评审 M-2）；两条**接受残余**成文：
+D-C 起两处分写的场景词重新过闸（评审 M-1 口径补句）、同词跨两片段按两提及计
+（评审 M-3——计的是含场景双字的片段数、不是相异双字，收紧需新的所有者裁定），
+均记入 ops 页与设计账 §4。
 
 ### 📉 可观测性降噪（2026-12-03）
 

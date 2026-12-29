@@ -111,8 +111,11 @@ const V2_PREFIX = "/v2";
 // agent=default 每笔 L0 写入一行，2026-12-06 日志巡检第 1 项噪音）。这里
 // 按 (team, agent) 记「已告警」：首次失败 WARN，之后同键降 DEBUG；ensure
 // 成功即清除标记，使「成功后再失败」的新一轮失败仍能 WARN 一次。容量帽
-// 与 metadata-service 的 ensuredChatMemoryAssets 同款 LRU 式淘汰。
-const CHAT_MEMORY_WARN_CACHE_SIZE = 4096;
+// 与 metadata-service 的 ensuredChatMemoryAssets 同款淘汰——**FIFO（Map 插
+// 入序，命中不重插），不是严格 LRU**（2026-12-28 评审 M-7 订正旧注「LRU 式」；
+// 对端 metadata-service :1444 同为 FIFO）。live 键数 ~7，淘汰分支实际不可达，
+// 由 chat-memory-ensure-warn.test.ts 的帽满钉守着。
+export const CHAT_MEMORY_WARN_CACHE_SIZE = 4096;
 const chatMemoryEnsureWarned = new Map<string, true>();
 
 /**
@@ -857,7 +860,7 @@ async function handleConversationAdd(body: unknown, auth: V2AuthContext, request
   }
 
   // 自动登记 chat_memory 资产（team+agent 粒度）并绑定到 agent。首次触发
-  // 会 create asset + append 绑定；后续同 (team, agent) 走进程内 LRU 短路。
+  // 会 create asset + append 绑定；后续同 (team, agent) 走进程内 FIFO 缓存短路。
   // 失败降级：只打 warn，不阻塞 conversation 写入 —— 记忆数据的可用性优先
   // 于资产登记的一致性（asset 登记失败时下次调用会自动重试）。重试语义
   // 保持不变（每次都调 ensure），只对日志降噪：同 (team, agent) 首次失败

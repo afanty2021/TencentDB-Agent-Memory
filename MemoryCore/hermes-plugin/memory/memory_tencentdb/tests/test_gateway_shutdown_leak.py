@@ -412,6 +412,7 @@ class GatewayShutdownLeakTest(unittest.TestCase):
         from memory.memory_tencentdb import supervisor as supervisor_module
 
         port = _pick_free_port()
+        provider = None
         prior = _set_env({
             "MEMORY_TENCENTDB_GATEWAY_HOST": "127.0.0.1",
             "MEMORY_TENCENTDB_GATEWAY_PORT": str(port),
@@ -434,6 +435,14 @@ class GatewayShutdownLeakTest(unittest.TestCase):
                 "owned-children reaping is broken.",
             )
         finally:
+            # 评审 M-6 (2026-12-28)：停掉 provider 的守护 watchdog——旧版这里缺
+            # shutdown()，watchdog 会在整个 pytest 进程余生里对已死的假网关走
+            # resurrect 分支。
+            if provider is not None:
+                try:
+                    provider.shutdown()
+                except Exception:
+                    pass
             _restore_env(prior)
 
     def test_external_gateway_is_not_killed(self) -> None:
@@ -575,6 +584,8 @@ class GatewayShutdownLeakTest(unittest.TestCase):
             "MEMORY_TENCENTDB_GATEWAY_CMD": self._fake_gateway_cmd(),
             "MEMORY_TENCENTDB_LLM_API_KEY": "old-key-AAA",
         })
+        provider_a = None
+        provider_b = None
         try:
             # --- first process lifetime ---
             provider_a = MemoryTencentdbProvider()
@@ -611,12 +622,119 @@ class GatewayShutdownLeakTest(unittest.TestCase):
                 "fresh process.",
             )
         finally:
+            # 评审 M-6 (2026-12-28)：同 exit-killer 用例——provider_b 的 watchdog
+            # 不得带着已死的假网关活过本用例。
+            for p in (provider_a, provider_b):
+                if p is not None:
+                    try:
+                        p.shutdown()
+                    except Exception:
+                        pass
             _restore_env(prior)
 
+    def test_atexit_hook_reaps_on_real_interpreter_exit(self) -> None:
+        """评审 I-1 (2026-12-28)：承重线钉——注册动作本身必须有效。
 
-# ---------------------------------------------------------------------------
-# Integration test — against the real Node Gateway (opt-in)
-# ---------------------------------------------------------------------------
+        上面的合同钉都直接调用杀手函数，删掉 ``atexit.register`` 那一行它们照样
+        全绿。本钉在**真实子进程**里走注册路径：driver 起 provider + 假网关后
+        干净退出（无任何显式杀手调用），唯一能收殓孩子的只有 atexit 钩子——
+        注册行被删 / 钩子未触发时假网关必然存活、本钉必红。
+        """
+        port = _pick_free_port()
+        driver = self._tmpdir / "atexit_driver.py"
+        driver.write_text(textwrap.dedent(
+            f"""\
+            import os, sys, time
+            sys.path.insert(0, os.environ["TDAI_PLUGIN_ROOT"])
+            os.environ["MEMORY_TENCENTDB_GATEWAY_HOST"] = "127.0.0.1"
+            os.environ["MEMORY_TENCENTDB_GATEWAY_PORT"] = os.environ["TDAI_PORT"]
+            os.environ["MEMORY_TENCENTDB_GATEWAY_CMD"] = os.environ["TDAI_CMD"]
+            from memory.memory_tencentdb import MemoryTencentdbProvider
+            provider = MemoryTencentdbProvider()
+            provider.initialize(session_id="atexit-real-exit", user_id="tester")
+            # initialize 经后台 daemon 线程拉起网关、不保证同步 ready——等假网关
+            # 写下 pid 文件再退出，否则解释器在 spawn 前就结束、本钉空转。
+            pid_file = os.environ["TDAI_PIDFILE"]
+            for _ in range(200):
+                if os.path.exists(pid_file) and open(pid_file).read().strip():
+                    break
+                time.sleep(0.05)
+            # 干净退出：全程不调杀手/shutdown——收殓只能由注册的 atexit 钩子完成。
+            sys.exit(0)
+            """
+        ))
+        env = os.environ.copy()
+        env.update({
+            "TDAI_PLUGIN_ROOT": str(_HERMES_PLUGIN_ROOT),
+            "TDAI_PORT": str(port),
+            "TDAI_CMD": self._fake_gateway_cmd(),
+            "TDAI_PIDFILE": str(self._pid_file),
+        })
+        proc = subprocess.Popen(
+            [sys.executable, str(driver)], env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        pid = None
+        try:
+            pid = _wait_for_pid_file(self._pid_file, timeout=8.0)
+            self.assertTrue(_pid_alive(pid))
+            rc = proc.wait(timeout=60)
+            self.assertEqual(rc, 0, f"driver exited {rc}")
+            self.assertTrue(
+                _wait_until_dead(pid, timeout=5.0),
+                f"Gateway pid={pid} survived the driver's clean interpreter exit — "
+                "the atexit registration is gone or never fires (评审 I-1 承重线)。"
+            )
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            if pid:
+                _kill_if_alive(pid)
+
+    def test_hung_owned_gateway_is_reclaimed_and_respawned(self) -> None:
+        """评审 M-5 (2026-12-28)：soft_release 合同下 owned 子进程「活而不健」时，
+        ensure_running 是唯一的进程内回收路径——SIGSTOP 假网关（进程活着、健康
+        探活挂）后调 ensure_running，必须先有界回收旧子进程再拉起新实例。外部
+        网关没有 owned 句柄，不走这条路（external 用例已钉「不杀没亲手起的」）。
+        """
+        from memory.memory_tencentdb import MemoryTencentdbProvider
+
+        port = _pick_free_port()
+        provider = None
+        prior = _set_env({
+            "MEMORY_TENCENTDB_GATEWAY_HOST": "127.0.0.1",
+            "MEMORY_TENCENTDB_GATEWAY_PORT": str(port),
+            "MEMORY_TENCENTDB_GATEWAY_CMD": self._fake_gateway_cmd(),
+        })
+        pid = None
+        try:
+            provider = MemoryTencentdbProvider()
+            provider.initialize(session_id="hung-gw-session", user_id="tester")
+            pid = _wait_for_pid_file(self._pid_file, timeout=8.0)
+
+            # 活而不健：SIGSTOP——监听还在内核、健康请求无响应，探活必失败
+            os.kill(pid, signal.SIGSTOP)
+            self.assertTrue(provider._supervisor.ensure_running(),
+                            "回收挂死 owned 网关后必须成功重拉")
+
+            deadline = time.monotonic() + 30.0
+            new_pid = int(self._pid_file.read_text().strip() or "0")
+            while time.monotonic() < deadline and new_pid == pid:
+                time.sleep(0.1)
+                if self._pid_file.exists():
+                    new_pid = int(self._pid_file.read_text().strip() or "0")
+            self.assertNotEqual(new_pid, pid,
+                                "旧挂死网关必须被回收替换，pid 不得复用")
+            self.assertTrue(_pid_alive(new_pid), "新网关必须活着")
+        finally:
+            if provider is not None:
+                try:
+                    provider.shutdown()
+                except Exception:
+                    pass
+            elif pid:
+                _kill_if_alive(pid)
+            _restore_env(prior)
 
 class RealGatewayShutdownTest(unittest.TestCase):
     """Opt-in integration test for graceful shutdown of the real Gateway.

@@ -180,11 +180,13 @@ def _scene_bigrams(s: str) -> set:
     return {cleaned[i:i + 2] for i in range(len(cleaned) - 1)} if len(cleaned) >= 2 else set()
 
 
-# One fragment = one "mention": bounded by whitespace and CJK/ASCII punctuation.
-# A contiguous run counts once no matter how many scene-name bigrams it happens
-# to contain — that is the whole point of the D-C fragment semantics.
+# One fragment = one "mention": bounded by whitespace and punctuation (CJK
+# punctuation plus the full ASCII set — the splitter must agree with
+# ``_clean_scene_name``'s ``[\s\-./_]+``: "缺书-补搜" / "缺书/补搜" are two
+# mentions, same as "缺书 补搜"; a contiguous run still counts once no matter
+# how many scene-name bigrams it contains (D-C fragment semantics).
 _FRAGMENT_SPLIT_RE = re.compile(
-    r"[\s，。、,.！!？?；;：:（）()【】\[\]{}<>《》“”‘’\"'…—·\n\r]+")
+    r"[\s，。、,.！!？?；;：:（）()【】\[\]{}<>《》“”‘’\"'…—·\-/\\|~#%@+=*\^_$&\x60\n\r]+")
 
 
 def _query_fragments(query: str) -> List[str]:
@@ -1206,8 +1208,9 @@ class MemoryTencentdbProvider(MemoryProvider):
                 # 子进程由 supervisor 的模块级 atexit 杀手在解释器正常
                 # 退出时统一收割；fork 守护进程的 os._exit 退出路径绕过
                 # atexit，网关届时存活并由下一进程 ensure_running 复用
-                # ——与 respawn 脚本托管姿态一致。网关侧 env/钥轮换仍须
-                # 显式重启网关（脚本托管时代已是如此）。
+                # ——与 respawn 脚本托管姿态一致。网关侧 env/钥/**代码**轮换仍须
+                # 显式重启网关（脚本托管时代已是如此；tsx 直跑检出源码，
+                # 2026-12-28 评审 M-4 补「code」）。
                 supervisor.soft_release()
             except Exception as e:
                 logger.debug("memory-tencentdb supervisor soft release failed: %s", e)

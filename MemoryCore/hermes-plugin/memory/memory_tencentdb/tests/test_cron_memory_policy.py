@@ -283,6 +283,21 @@ class TestPickSceneForQuery:
         assert pick_scene_for_query("缺书 补搜", []) is None
         assert pick_scene_for_query("", self.SCENES) is None
 
+    def test_punctuation_joined_words_are_two_fragments(self):
+        """评审 M-2 (2026-12-28)：切分集与 ``_clean_scene_name`` 的 ``[\\s\\-./_]+``
+        对齐——补全 ASCII 标点后，「缺书-补搜」「缺书/补搜」与空格形同为两个片段
+        （此前连字符 / 斜杠形算 1 片段、不过闸，与文档「空白 + CJK/ASCII 标点」
+        的口径相悖）。"""
+        for q in ("缺书-补搜", "缺书/补搜", "缺书、补搜"):
+            assert pick_scene_for_query(q, self.SCENES) == "图书检索-缺书监控与补搜策略.md", q
+
+    def test_same_word_across_two_fragments_is_an_accepted_residual(self):
+        """评审 M-3 (2026-12-28) **接受残余**成文钉：闸计的是「含场景双字的片段
+        数」，不是相异双字——同词分写两片段（「平台 平台怎么登」）按两提及过闸。
+        D-C 口径下的已知行为，收紧需新的所有者裁定；本钉锁现状防无意识漂移。"""
+        short = ["师训平台.md"]
+        assert pick_scene_for_query("平台 平台怎么登", short) == "师训平台.md"
+
 
 class TestSceneBigramsSuffixHandling:
     r"""M-7: ``.md`` is stripped as a suffix FIRST — the old separator class
